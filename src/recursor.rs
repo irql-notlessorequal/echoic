@@ -77,6 +77,14 @@ pub trait RecursiveResolver: Send + Sync {
             })
     }
 
+    async fn resolve_uncached(
+        &self,
+        query: Query,
+        dnssec_ok: bool,
+    ) -> Result<Message, RecursorError> {
+        self.resolve(query, dnssec_ok).await
+    }
+
     async fn stale_cached_response(&self, _query: Query, _dnssec_ok: bool) -> Option<Message> {
         None
     }
@@ -202,6 +210,14 @@ impl RecursiveResolver for CachedRecursiveResolver {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn resolve_uncached(
+        &self,
+        query: Query,
+        dnssec_ok: bool,
+    ) -> Result<Message, RecursorError> {
+        self.inner.resolve(query, dnssec_ok).await
     }
 
     async fn stale_cached_response(&self, query: Query, _dnssec_ok: bool) -> Option<Message> {
@@ -556,6 +572,34 @@ mod tests {
             replacement
                 .get(&key, std::time::SystemTime::now())
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn uncached_resolution_bypasses_persistent_cache() {
+        use crate::persistent_cache::{CacheKey, PersistentDnsCache};
+        use hickory_server::proto::rr::{DNSClass, RecordType};
+        let config = crate::config::CacheConfig::default();
+        let cache = Arc::new(PersistentDnsCache::new(&config));
+        let handle = Arc::new(ArcSwap::from_pointee(Some(cache.clone())));
+        let resolver = CachedRecursiveResolver::new(Arc::new(CacheOnlyResolver), handle);
+        let name = Name::from_ascii("example.com.").unwrap();
+        let key = CacheKey {
+            name: name.clone(),
+            qtype: RecordType::A,
+            qclass: DNSClass::IN,
+            dnssec_ok: false,
+        };
+        let mut message = Message::response(42, hickory_server::proto::op::OpCode::Query);
+        message.add_query(Query::query(name.clone(), RecordType::A));
+        cache.insert(key, message, std::time::SystemTime::now());
+        let query = Query::query(name, RecordType::A);
+        let cached = resolver.resolve_cached(query.clone(), false).await.unwrap();
+        assert!(cached.cache_hit);
+        let error = resolver.resolve_uncached(query, false).await.unwrap_err();
+        assert!(
+            matches!(error, RecursorError::Message("unexpected upstream lookup")),
+            "{error:?}"
         );
     }
 

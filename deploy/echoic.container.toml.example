@@ -9,6 +9,9 @@ refuse_any = true
 padding_block_size = 128
 padding_random = false
 
+[chain]
+enabled = false
+
 [[tls]]
 name = "public"
 cert = "/etc/echoic/tls/fullchain.pem"

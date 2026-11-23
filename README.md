@@ -10,6 +10,7 @@ Supporting features like...
 - EDNS TCP Keepalive (RFC 7828)
 - EDNS Padding (RFC 7830)
 - Extended DNS Errors (RFC 8914)
+- CHAIN query requests (RFC 7901)
 - Memory caching
 - Persistent file caching
 - Case randomization for responses

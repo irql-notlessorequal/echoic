@@ -131,6 +131,7 @@ pub async fn run_with_logging(
             inflight_store.clone(),
             &config.server_limits,
             &config.edns,
+            &config.chain,
             config.policy.refuse_any,
             config.logging.query_names,
             blocklist.clone(),
@@ -573,6 +574,7 @@ async fn reload_once(
                 edns_padding_block_size: new_config.edns.padding_block_size,
                 edns_padding_random: new_config.edns.padding_random,
                 blocklist: new_blocklist.clone(),
+                chain_enabled: new_config.chain.enabled,
             };
 
             let tls_state = if let Some(tls_name) = &new_listener.tls {

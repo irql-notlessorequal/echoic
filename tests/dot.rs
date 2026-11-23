@@ -138,6 +138,7 @@ limits = {{ max_connections = 8 }}
         ))),
         &config.server_limits,
         &config.edns,
+        &config.chain,
         config.policy.refuse_any,
         false,
         echoic::rpz::RpzPolicy::empty(),

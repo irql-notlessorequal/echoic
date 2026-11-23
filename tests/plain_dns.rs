@@ -193,6 +193,7 @@ async fn start_config(config: &Config, validating: bool, inflight: usize) -> Tes
         Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(inflight)))),
         &config.server_limits,
         &config.edns,
+        &config.chain,
         config.policy.refuse_any,
         config.logging.query_names,
         blocklist,

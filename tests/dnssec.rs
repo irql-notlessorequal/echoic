@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use echoic::chain::encode_chain_name;
 use echoic::config::Config;
 use echoic::listeners::{ListenerRuntime, start_listener};
 use echoic::query::QueryService;
@@ -44,7 +45,8 @@ use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseI
 use hickory_server::store::in_memory::InMemoryZoneHandler;
 use hickory_server::zone_handler::{AxfrPolicy, Catalog, MessageResponse, ZoneHandler, ZoneType};
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 
 const ROOT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -609,6 +611,15 @@ impl DnssecServer {
 }
 
 fn config(root_hints: &std::path::Path, trust_anchor: &std::path::Path, validate: bool) -> Config {
+    config_with_protocol(root_hints, trust_anchor, validate, "udp")
+}
+
+fn config_with_protocol(
+    root_hints: &std::path::Path,
+    trust_anchor: &std::path::Path,
+    validate: bool,
+    protocol: &str,
+) -> Config {
     let source = format!(
         r#"
 [logging]
@@ -616,8 +627,11 @@ level = "off"
 
 [dnssec]
 enabled = true
-validate = {}
+validate = {validate}
 trust_anchor = "{}"
+
+[chain]
+enabled = {validate}
 
 [recursor]
 root_hints = "{}"
@@ -625,10 +639,9 @@ deny_server = []
 
 [[listeners]]
 name = "test"
-protocol = "udp"
+protocol = "{protocol}"
 address = "127.0.0.1:0"
 "#,
-        validate,
         trust_anchor.display(),
         root_hints.display()
     );
@@ -655,6 +668,16 @@ async fn start_dnssec_server_with_modes(
     nsec_mode: NsecProofMode,
     validate: bool,
 ) -> DnssecServer {
+    start_dnssec_server_with_protocol(ds_mode, ns_mode, nsec_mode, validate, "udp").await
+}
+
+async fn start_dnssec_server_with_protocol(
+    ds_mode: DsResponseMode,
+    ns_mode: AncestorNsMode,
+    nsec_mode: NsecProofMode,
+    validate: bool,
+    protocol: &str,
+) -> DnssecServer {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root_hints = directory.path().join("root.hints");
     std::fs::write(
@@ -670,7 +693,7 @@ async fn start_dnssec_server_with_modes(
     std::fs::write(&trust_anchor, format!(". 3600 IN DNSKEY {root_key}\n"))
         .expect("write trust anchor");
 
-    let config = config(&root_hints, &trust_anchor, validate);
+    let config = config_with_protocol(&root_hints, &trust_anchor, validate, protocol);
     let resolver = build_recursor_with_provider(&config, provider).expect("build DNSSEC recursor");
     let stats = Arc::new(Stats::default());
     let service = QueryService::new(
@@ -680,6 +703,7 @@ async fn start_dnssec_server_with_modes(
         Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(16)))),
         &config.server_limits,
         &config.edns,
+        &config.chain,
         config.policy.refuse_any,
         config.logging.query_names,
         echoic::rpz::RpzPolicy::empty(),
@@ -715,6 +739,52 @@ async fn udp_query(address: SocketAddr, message: Message) -> Message {
         .expect("query timed out")
         .expect("receive response");
     Message::from_vec(&buffer[..length]).expect("decode response")
+}
+
+async fn tcp_query(address: SocketAddr, message: Message) -> Message {
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let bytes = message.to_vec().expect("encode query");
+    let length = u16::try_from(bytes.len()).expect("query length");
+    stream
+        .write_all(&length.to_be_bytes())
+        .await
+        .expect("write length");
+    stream.write_all(&bytes).await.expect("write query");
+
+    let mut response_length = [0; 2];
+    stream
+        .read_exact(&mut response_length)
+        .await
+        .expect("read response length");
+    let mut response = vec![0; usize::from(u16::from_be_bytes(response_length))];
+    stream
+        .read_exact(&mut response)
+        .await
+        .expect("read response");
+    Message::from_vec(&response).expect("decode response")
+}
+
+fn chain_query(qname: &str, query_type: RecordType, closest: &str) -> Message {
+    let mut message = query(qname, query_type);
+    let mut edns = Edns::new();
+    edns.set_version(0);
+    edns.set_dnssec_ok(true);
+    edns.options_mut().insert(EdnsOption::Unknown(
+        EdnsCode::Chain.into(),
+        encode_chain_name(&name(closest)),
+    ));
+    message.set_edns(edns);
+    message
+}
+
+fn chain_payload(message: &Message) -> Option<Vec<u8>> {
+    let option = message.edns.as_ref()?.option(EdnsCode::Chain)?;
+    match option {
+        EdnsOption::Unknown(code, payload) if *code == u16::from(EdnsCode::Chain) => {
+            Some(payload.clone())
+        }
+        _ => None,
+    }
 }
 
 fn ede_info_code(response: &Message) -> Option<u16> {
@@ -1015,4 +1085,106 @@ async fn dnssec_lookups_observe_upstream_pacing_and_retain_validation() {
             .iter()
             .all(|record| record.proof.is_secure())
     );
+}
+
+#[tokio::test]
+async fn chain_over_tcp_returns_signed_secure_chain() {
+    let server = start_dnssec_server_with_protocol(
+        DsResponseMode::Normal,
+        AncestorNsMode::Normal,
+        NsecProofMode::Valid,
+        true,
+        "tcp",
+    )
+    .await;
+    let request = chain_query("www.sub.example.", RecordType::A, "example.");
+    let response = tcp_query(server.runtime.bound_address, request).await;
+
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authentic_data);
+    assert_eq!(
+        chain_payload(&response),
+        Some(encode_chain_name(&name("sub.example.")))
+    );
+    let types: Vec<_> = response
+        .authorities
+        .iter()
+        .map(Record::record_type)
+        .collect();
+    for record_type in [
+        RecordType::DS,
+        RecordType::DNSKEY,
+        RecordType::NS,
+        RecordType::RRSIG,
+    ] {
+        assert!(types.contains(&record_type), "missing {record_type}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn chain_over_tcp_returns_signed_insecure_chain() {
+    let server = start_dnssec_server_with_protocol(
+        DsResponseMode::Normal,
+        AncestorNsMode::Normal,
+        NsecProofMode::Valid,
+        true,
+        "tcp",
+    )
+    .await;
+    let request = chain_query("www.insecure.example.", RecordType::A, "example.");
+    let response = tcp_query(server.runtime.bound_address, request).await;
+
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(!response.metadata.authentic_data);
+    assert_eq!(
+        chain_payload(&response),
+        Some(encode_chain_name(&name("insecure.example.")))
+    );
+    let types: Vec<_> = response
+        .authorities
+        .iter()
+        .map(Record::record_type)
+        .collect();
+    assert!(types.contains(&RecordType::NSEC));
+    assert!(types.contains(&RecordType::NS));
+    assert!(!types.contains(&RecordType::DNSKEY));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn chain_over_tcp_returns_secure_negative_chain() {
+    let server = start_dnssec_server_with_protocol(
+        DsResponseMode::Normal,
+        AncestorNsMode::Normal,
+        NsecProofMode::Valid,
+        true,
+        "tcp",
+    )
+    .await;
+    let request = chain_query("missing.sub.example.", RecordType::A, "example.");
+    let response = tcp_query(server.runtime.bound_address, request).await;
+
+    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+    assert!(response.metadata.authentic_data);
+    assert_eq!(
+        chain_payload(&response),
+        Some(encode_chain_name(&name("sub.example.")))
+    );
+    let types: Vec<_> = response
+        .authorities
+        .iter()
+        .map(Record::record_type)
+        .collect();
+    for record_type in [
+        RecordType::NSEC,
+        RecordType::SOA,
+        RecordType::DS,
+        RecordType::DNSKEY,
+        RecordType::NS,
+        RecordType::RRSIG,
+    ] {
+        assert!(types.contains(&record_type), "missing {record_type}");
+    }
+    server.stop().await;
 }

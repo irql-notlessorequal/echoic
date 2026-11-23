@@ -357,6 +357,7 @@ async fn start_recursion_server_with_minimization(
         Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(16)))),
         &config.server_limits,
         &config.edns,
+        &config.chain,
         config.policy.refuse_any,
         config.logging.query_names,
         echoic::rpz::RpzPolicy::empty(),

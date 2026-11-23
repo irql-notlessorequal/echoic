@@ -80,6 +80,8 @@ pub struct Config {
     #[serde(default)]
     pub dnssec: DnssecConfig,
     #[serde(default)]
+    pub chain: ChainConfig,
+    #[serde(default)]
     pub server_limits: ServerLimits,
     #[serde(default)]
     pub blocklist: BlocklistConfig,
@@ -157,6 +159,7 @@ impl Config {
         self.validate_logging(&mut errors);
         self.validate_recursor(&mut errors);
         self.validate_dnssec(&mut errors);
+        self.validate_chain(&mut errors);
         self.validate_server_limits(&mut errors);
         self.validate_blocklist(&mut errors);
         self.validate_cache(&mut errors);
@@ -418,6 +421,18 @@ impl Config {
                 "dnssec.nsec3_soft_iteration_limit must not exceed nsec3_hard_iteration_limit"
                     .to_owned(),
             );
+        }
+    }
+
+    fn validate_chain(&self, errors: &mut Vec<String>) {
+        if !self.chain.enabled {
+            return;
+        }
+        if !self.dnssec.enabled {
+            errors.push("chain.enabled requires dnssec.enabled = true".to_owned());
+        }
+        if !self.dnssec.validate {
+            errors.push("chain.enabled requires dnssec.validate = true".to_owned());
         }
     }
 
@@ -917,6 +932,13 @@ impl Default for DnssecConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
@@ -1122,6 +1144,35 @@ address = "127.0.0.1:5353"
             ));
             assert!(message.contains("edns.padding_block_size"));
         }
+    }
+
+    #[test]
+    fn chain_defaults_to_disabled_and_requires_dnssec_validation() {
+        let config = Config::from_toml_str(MINIMAL_CONFIG).expect("minimal config");
+        assert!(!config.chain.enabled);
+
+        Config::from_toml_str(&format!("[chain]\nenabled = true\n{MINIMAL_CONFIG}"))
+            .expect("chain with default dnssec");
+
+        for dnssec in [
+            "[dnssec]\nenabled = false\n",
+            "[dnssec]\nvalidate = false\n",
+        ] {
+            let message = validation_message(&format!(
+                "[chain]\nenabled = true\n{dnssec}{MINIMAL_CONFIG}"
+            ));
+            assert!(message.contains("chain.enabled requires dnssec"));
+        }
+    }
+
+    #[test]
+    fn chain_rejects_unknown_fields() {
+        assert!(matches!(
+            Config::from_toml_str(&format!(
+                "[chain]\nenabled = true\nbogus = 1\n{MINIMAL_CONFIG}"
+            )),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]
