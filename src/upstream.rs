@@ -98,6 +98,10 @@ impl Bucket {
     }
 }
 
+fn per_server_quota(limits: &UpstreamLimits) -> &UpstreamQuota {
+    limits.per_server.as_ref().unwrap_or(&limits.global)
+}
+
 struct State {
     limits: Option<UpstreamLimits>,
     global: Option<Bucket>,
@@ -147,8 +151,9 @@ impl UpstreamPacer {
             if let Some(global) = &mut state.global {
                 global.refill(&old.global, now);
             }
+            let per_server = per_server_quota(&old);
             for bucket in state.servers.values_mut() {
-                bucket.refill(&old.per_server, now);
+                bucket.refill(per_server, now);
             }
         }
         if let Some(new) = &limits {
@@ -157,8 +162,9 @@ impl UpstreamPacer {
             } else {
                 state.global = Some(Bucket::new(&new.global, now));
             }
+            let per_server = per_server_quota(new);
             for bucket in state.servers.values_mut() {
-                bucket.tokens = bucket.tokens.min(f64::from(new.per_server.burst));
+                bucket.tokens = bucket.tokens.min(f64::from(per_server.burst));
             }
         } else {
             state.global = None;
@@ -270,10 +276,11 @@ impl UpstreamPacer {
                     });
                 };
                 let now = Instant::now();
+                let per_server = per_server_quota(&limits);
                 if now.duration_since(state.cleanup) >= BUCKET_CLEANUP_INTERVAL {
                     state.servers.retain(|_, bucket| {
-                        bucket.refill(&limits.per_server, now);
-                        bucket.tokens < f64::from(limits.per_server.burst)
+                        bucket.refill(per_server, now);
+                        bucket.tokens < f64::from(per_server.burst)
                     });
                     state.cleanup = now;
                 }
@@ -283,9 +290,9 @@ impl UpstreamPacer {
                 let server = state
                     .servers
                     .entry(ip)
-                    .or_insert_with(|| Bucket::new(&limits.per_server, now));
-                server.refill(&limits.per_server, now);
-                let wait = global_wait.max(server.wait(&limits.per_server));
+                    .or_insert_with(|| Bucket::new(per_server, now));
+                server.refill(per_server, now);
+                let wait = global_wait.max(server.wait(per_server));
                 let deadline = started + limits.max_wait;
                 if pending.is_some() && now >= deadline {
                     self.stats.record_upstream_rejected();
@@ -372,7 +379,8 @@ impl Drop for SendPermit {
                     global.tokens = (global.tokens + 1.0).min(f64::from(limits.global.burst));
                 }
                 if let Some(server) = state.servers.get_mut(&self.ip) {
-                    server.tokens = (server.tokens + 1.0).min(f64::from(limits.per_server.burst));
+                    let per_server = per_server_quota(&limits);
+                    server.tokens = (server.tokens + 1.0).min(f64::from(per_server.burst));
                 }
             }
             drop(state);
@@ -764,7 +772,7 @@ mod tests {
     fn limits() -> UpstreamLimits {
         UpstreamLimits {
             global: UpstreamQuota { qps: 2, burst: 2 },
-            per_server: UpstreamQuota { qps: 1, burst: 1 },
+            per_server: Some(UpstreamQuota { qps: 1, burst: 1 }),
             max_pending: 1,
             max_wait: Duration::from_secs(2),
         }
@@ -784,7 +792,7 @@ mod tests {
         let quota = UpstreamQuota { qps: 3, burst: 1 };
         let config = UpstreamLimits {
             global: quota.clone(),
-            per_server: quota,
+            per_server: Some(quota),
             max_pending: 1,
             max_wait: Duration::from_secs(1),
         };
@@ -827,6 +835,31 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         waiting.await.unwrap().sent();
         assert_eq!(pacer.state.lock().unwrap().pending, 0);
+    }
+
+    #[test]
+    fn omitted_per_server_quota_inherits_global_quota() {
+        let mut config = limits();
+        config.per_server = None;
+        assert_eq!(per_server_quota(&config), &config.global);
+        config.per_server = Some(UpstreamQuota { qps: 1, burst: 1 });
+        assert_eq!(
+            per_server_quota(&config),
+            config.per_server.as_ref().unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn omitted_per_server_still_charges_destination_buckets() {
+        let mut config = limits();
+        config.global.burst = 1;
+        config.per_server = None;
+        let pacer = UpstreamPacer::new(Some(config), Arc::new(Stats::default()));
+        let ip: IpAddr = SERVER_A.parse().unwrap();
+        pacer.acquire(ip).await.unwrap().sent();
+        let state = pacer.state.lock().unwrap();
+        assert_eq!(state.servers.len(), 1);
+        assert_eq!(state.servers[&ip].tokens, 0.0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -891,7 +924,7 @@ mod tests {
             .sent();
         pacer.reconfigure(Some(config.clone()));
         assert!(pacer.acquire(SERVER_A.parse().unwrap()).await.is_none());
-        config.per_server.burst = 10;
+        config.per_server.as_mut().unwrap().burst = 10;
         pacer.reconfigure(Some(config));
         assert!(pacer.acquire(SERVER_A.parse().unwrap()).await.is_none());
     }

@@ -48,6 +48,7 @@ const DEFAULT_MAX_INFLIGHT_QUERIES: usize = 2_048;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const DEFAULT_UPSTREAM_MAX_WAIT: Duration = Duration::from_millis(200);
 const DEFAULT_CACHE_MAX_ENTRIES: u64 = 100_000;
 const DEFAULT_CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_CACHE_MAX_TTL: Duration = Duration::from_secs(3_600);
@@ -357,10 +358,11 @@ impl Config {
 
     fn validate_recursor(&self, errors: &mut Vec<String>) {
         if let Some(limits) = &self.recursor.upstream_limits {
-            for (name, quota) in [
-                ("global", &limits.global),
-                ("per_server", &limits.per_server),
-            ] {
+            let mut quotas = vec![("global", &limits.global)];
+            if let Some(quota) = &limits.per_server {
+                quotas.push(("per_server", quota));
+            }
+            for (name, quota) in quotas {
                 if quota.qps == 0 || quota.burst == 0 {
                     errors.push(format!(
                         "recursor.upstream_limits.{name}: qps and burst must be greater than zero"
@@ -888,9 +890,10 @@ pub struct UpstreamQuota {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamLimits {
     pub global: UpstreamQuota,
-    pub per_server: UpstreamQuota,
+    #[serde(default)]
+    pub per_server: Option<UpstreamQuota>,
     pub max_pending: usize,
-    #[serde(with = "humantime_serde")]
+    #[serde(default = "default_upstream_max_wait", with = "humantime_serde")]
     pub max_wait: Duration,
 }
 
@@ -1086,6 +1089,10 @@ fn default_shutdown_grace() -> Duration {
     DEFAULT_SHUTDOWN_GRACE
 }
 
+fn default_upstream_max_wait() -> Duration {
+    DEFAULT_UPSTREAM_MAX_WAIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1114,12 @@ address = "127.0.0.1:5353"
     fn upstream_limits_are_optional_and_validate_rates_and_waiting() {
         let config = Config::from_toml_str(MINIMAL_CONFIG).unwrap();
         assert!(config.recursor.upstream_limits.is_none());
+        let minimal_limits =
+            "[recursor.upstream_limits]\nglobal = { qps=100, burst=10 }\nmax_pending=0\n";
+        let parsed = Config::from_toml_str(&format!("{minimal_limits}{MINIMAL_CONFIG}")).unwrap();
+        let parsed_limits = parsed.recursor.upstream_limits.expect("upstream limits");
+        assert!(parsed_limits.per_server.is_none());
+        assert_eq!(parsed_limits.max_wait, Duration::from_millis(200));
         let limits = "[recursor.upstream_limits]\nglobal = { qps=100, burst=10 }\nper_server = { qps=20, burst=2 }\nmax_pending=0\nmax_wait='0s'\n";
         Config::from_toml_str(&format!("{limits}{MINIMAL_CONFIG}")).unwrap();
         for invalid in [

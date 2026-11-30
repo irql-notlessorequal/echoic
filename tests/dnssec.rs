@@ -1044,7 +1044,7 @@ async fn dnssec_lookups_observe_upstream_pacing_and_retain_validation() {
     let mut config = config(&root_hints, &trust_anchor, true);
     config.recursor.upstream_limits = Some(UpstreamLimits {
         global: UpstreamQuota { qps: 1, burst: 1 },
-        per_server: UpstreamQuota { qps: 1, burst: 1 },
+        per_server: Some(UpstreamQuota { qps: 1, burst: 1 }),
         max_pending: 0,
         max_wait: Duration::ZERO,
     });
@@ -1068,7 +1068,7 @@ async fn dnssec_lookups_observe_upstream_pacing_and_retain_validation() {
     );
     config.recursor.upstream_limits = Some(UpstreamLimits {
         global: UpstreamQuota { qps: 50, burst: 1 },
-        per_server: UpstreamQuota { qps: 50, burst: 1 },
+        per_server: Some(UpstreamQuota { qps: 50, burst: 1 }),
         max_pending: 32,
         max_wait: Duration::from_millis(200),
     });

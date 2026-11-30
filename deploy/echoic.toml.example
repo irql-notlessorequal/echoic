@@ -106,6 +106,6 @@ shutdown_grace = "10s"
 # Optional upstream pacing; rates count DNS messages across all listeners.
 # [recursor.upstream_limits]
 # global = { qps = 2000, burst = 200 }
-# per_server = { qps = 200, burst = 20 }
+# per_server = { qps = 200, burst = 20 } # optional; defaults to the global quota per IP
 # max_pending = 128
-# max_wait = "200ms"
+# max_wait = "200ms" # optional; defaults to 200ms

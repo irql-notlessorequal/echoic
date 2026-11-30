@@ -683,7 +683,7 @@ async fn upstream_pacing_failures_recover_and_cached_answers_bypass_pacing() {
     let mut config = config_with_root_hints(&hints, None);
     config.recursor.upstream_limits = Some(UpstreamLimits {
         global: UpstreamQuota { qps: 1, burst: 2 },
-        per_server: UpstreamQuota { qps: 1, burst: 2 },
+        per_server: Some(UpstreamQuota { qps: 1, burst: 2 }),
         max_pending: 0,
         max_wait: Duration::ZERO,
     });

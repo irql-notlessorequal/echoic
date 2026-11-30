@@ -709,7 +709,7 @@ mod tests {
         config.recursor.deny_server = Some(Vec::new());
         let quota = UpstreamLimits {
             global: UpstreamQuota { qps: 20, burst: 1 },
-            per_server: UpstreamQuota { qps: 20, burst: 1 },
+            per_server: Some(UpstreamQuota { qps: 20, burst: 1 }),
             max_pending: 8,
             max_wait: Duration::from_secs(1),
         };
@@ -752,7 +752,7 @@ mod tests {
         let mut tight = quota;
         tight.max_wait = Duration::ZERO;
         tight.global.qps = 1;
-        tight.per_server.qps = 1;
+        tight.per_server.as_mut().unwrap().qps = 1;
         pacer.reconfigure(Some(tight));
         let uncached = Query::query(Name::from_ascii("other.example.").unwrap(), RecordType::A);
         let error = tokio::time::timeout(
