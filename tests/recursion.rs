@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -42,6 +43,7 @@ const AUTH_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
 const PARENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
 const CHILD_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 5);
 const ANSWER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+const SILENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 6);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -285,6 +287,105 @@ fn soa_record(zone: &str) -> Record {
             300,
         )),
     )
+}
+
+#[derive(Clone)]
+struct SilentNsProvider {
+    silent_queries: Arc<AtomicU64>,
+    runtime: TokioRuntimeProvider,
+}
+
+impl SilentNsProvider {
+    fn new(silent_queries: Arc<AtomicU64>) -> Self {
+        Self {
+            silent_queries,
+            runtime: TokioRuntimeProvider::new(),
+        }
+    }
+}
+
+impl ConnectionProvider for SilentNsProvider {
+    type Conn = SilentNsHandle;
+    type FutureConn = std::future::Ready<Result<Self::Conn, NetError>>;
+    type RuntimeProvider = TokioRuntimeProvider;
+
+    fn new_connection(
+        &self,
+        ip: IpAddr,
+        _config: &ConnectionConfig,
+        _cx: &PoolContext,
+    ) -> Result<Self::FutureConn, NetError> {
+        let handle = if ip == IpAddr::V4(SILENT_IP) {
+            SilentNsHandle::Silent(self.silent_queries.clone())
+        } else if ip == IpAddr::V4(ROOT_IP) {
+            SilentNsHandle::Role(Role::Root)
+        } else if ip == IpAddr::V4(TLD_IP) {
+            SilentNsHandle::Role(Role::Tld)
+        } else if ip == IpAddr::V4(AUTH_IP) {
+            SilentNsHandle::Role(Role::Auth)
+        } else {
+            return Err(NetError::from(format!("unexpected mock server {ip}")));
+        };
+        Ok(std::future::ready(Ok(handle)))
+    }
+
+    fn runtime_provider(&self) -> &Self::RuntimeProvider {
+        &self.runtime
+    }
+}
+
+#[derive(Clone)]
+enum SilentNsHandle {
+    Silent(Arc<AtomicU64>),
+    Role(Role),
+}
+
+impl DnsHandle for SilentNsHandle {
+    type Response = Pin<Box<dyn futures_util::Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Runtime = TokioRuntimeProvider;
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        match self {
+            Self::Silent(queries) => {
+                queries.fetch_add(1, Ordering::Relaxed);
+                Box::pin(futures_util::stream::pending())
+            }
+            Self::Role(role) => {
+                let response = match request.queries.first() {
+                    Some(query) => answer_with_silent_ns(*role, request.metadata.id, query),
+                    None => Message::error_msg(
+                        request.metadata.id,
+                        OpCode::Query,
+                        ResponseCode::FormErr,
+                    ),
+                };
+                let response = DnsResponse::from_message(response).map_err(NetError::from);
+                Box::pin(futures_util::stream::iter(vec![response]))
+            }
+        }
+    }
+}
+
+fn answer_with_silent_ns(role: Role, id: u16, query: &Query) -> Message {
+    if role != Role::Tld
+        || !query
+            .name()
+            .to_string()
+            .eq_ignore_ascii_case("sub.example.")
+    {
+        return answer(role, id, query);
+    }
+
+    let mut response = Message::response(id, OpCode::Query);
+    response.add_query(query.clone());
+    referral(
+        &mut response,
+        "sub.example.",
+        "ns.silent.example.",
+        SILENT_IP,
+    );
+    referral(&mut response, "sub.example.", "ns.auth.example.", AUTH_IP);
+    response
 }
 
 struct RecursionServer {
@@ -625,5 +726,42 @@ async fn upstream_pacing_failures_recover_and_cached_answers_bypass_pacing() {
     assert_eq!(
         sent,
         counters.count(Role::Root) + counters.count(Role::Tld) + counters.count(Role::Auth)
+    );
+}
+
+#[tokio::test]
+async fn silent_authoritative_server_does_not_stall_parallel_lookup() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let hints = directory.path().join("root.hints");
+    std::fs::write(
+        &hints,
+        format!(". 3600 NS root.test.\nroot.test. 3600 A {ROOT_IP}\n"),
+    )
+    .expect("write root hints");
+    let config = config_with_root_hints(&hints, None);
+    let silent_queries = Arc::new(AtomicU64::new(0));
+    let resolver =
+        build_recursor_with_provider(&config, SilentNsProvider::new(silent_queries.clone()))
+            .expect("build recursor");
+
+    let request = Query::query(
+        Name::from_ascii("www.sub.example.").expect("query name"),
+        RecordType::A,
+    );
+    let response = tokio::time::timeout(Duration::from_secs(3), resolver.resolve(request, false))
+        .await
+        .expect("healthy name server answers before the silent one")
+        .expect("resolution succeeds");
+
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| matches!(record.data, RData::A(address) if address.0 == ANSWER_IP))
+    );
+    assert!(
+        silent_queries.load(Ordering::Relaxed) >= 1,
+        "silent name server should be queried alongside the healthy one"
     );
 }

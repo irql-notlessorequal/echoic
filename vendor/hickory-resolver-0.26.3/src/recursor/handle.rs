@@ -1077,7 +1077,7 @@ fn recursor_opts(
         validate: false, // we'll need to do any dnssec validation differently in a recursor (top-down rather than bottom-up)
         preserve_intermediates: true,
         recursion_desired: false,
-        num_concurrent_reqs: 1,
+        num_concurrent_reqs: NUM_CONCURRENT_UPSTREAM_REQUESTS,
         avoid_local_udp_ports,
         case_randomization,
         edns_payload_len,
@@ -1110,6 +1110,10 @@ const MAX_GLUELESS_FOLLOW: usize = 5;
 
 /// Maximum number of upstream queries the recursor will issue for a single client query.
 const MAX_QUERIES_PER_REQUEST: u8 = 200;
+
+/// Number of authoritative servers queried in parallel for each lookup. Querying more than one
+/// server lets a responsive server answer before an unresponsive one consumes the whole timeout.
+const NUM_CONCURRENT_UPSTREAM_REQUESTS: usize = 4;
 
 #[cfg(test)]
 mod tests {
