@@ -12,6 +12,11 @@ padding_random = false
 [chain]
 enabled = false
 
+[security]
+min_tls_version = "1.2"
+# block_small_curves = true # P-384 only; clients without P-384 cannot connect
+# post_quantum = true # offer X25519MLKEM768 first
+
 [[tls]]
 name = "public"
 cert = "/etc/echoic/tls/fullchain.pem"

@@ -44,7 +44,12 @@ fn run() -> anyhow::Result<()> {
                 config.blocklist.rpz_origin.as_deref(),
             )?;
             for tls in &config.tls {
-                echoic::tls::TlsState::load(&tls.cert, &tls.key, echoic::config::Protocol::Dot)?;
+                echoic::tls::TlsState::load(
+                    &tls.cert,
+                    &tls.key,
+                    echoic::config::Protocol::Dot,
+                    &config.security,
+                )?;
             }
         }
         println!("configuration OK");

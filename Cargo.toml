@@ -21,15 +21,15 @@ getrandom = "0.4"
 governor = "0.10"
 hyper = "1.11"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
-hickory-net = { version = "=0.26.3", features = ["tls-ring", "tokio"] }
+hickory-net = { version = "=0.26.3", features = ["tls-aws-lc-rs", "tokio"] }
 metrics = "0.24.1"
-hickory-server = { version = "=0.26.3", features = ["dnssec-ring", "metrics", "recursor", "tls-ring"] }
+hickory-server = { version = "=0.26.3", features = ["dnssec-aws-lc-rs", "metrics", "recursor", "tls-aws-lc-rs"] }
 humantime-serde = "1.1"
 ipnet = { version = "2.11", features = ["serde"] }
 serde_json = "1.0"
 moka = { version = "0.12", features = ["sync"] }
 notify = "8.2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1.15"
 tokio-rustls = "0.26"
 serde = { version = "1.0", features = ["derive"] }

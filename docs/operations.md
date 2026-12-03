@@ -54,6 +54,10 @@ Zero-TTL responses are excluded from caching. Stale answers have zero TTLs and c
 
 Custom landing HTML and CSS files reload automatically when changed. Listener address and protocol changes continue to require a restart. Reload and shutdown signal handlers are installed before listeners start accepting connections.
 
+## TLS policy
+
+`[security]` applies to DoT and DoH listeners. `min_tls_version` defaults to `"1.2"`; setting it to `"1.3"` rejects TLS 1.2 handshakes. `block_small_curves = true` allows only P-384 key exchange and excludes X25519 and P-256, which breaks clients that do not offer P-384. `post_quantum = true` offers X25519MLKEM768 first, even with the curve floor. DNSSEC validation and upstream DoT are unchanged. TLS state is rebuilt on reload, so these settings take effect on SIGHUP or file change.
+
 ## Metrics and readiness
 
 DoH listeners expose Prometheus text metrics at `/metrics`, using the listener's hostname and ACL rules. Metrics include served requests by protocol, admission rejections, SERVFAILs, blocked requests, cache operations, upstream failures, query duration sum and count, and available global query permits. Cache counters include internal resolver operations and complete-response cache hits.
@@ -62,7 +66,7 @@ DoH listeners expose Prometheus text metrics at `/metrics`, using the listener's
 
 ## Rust API compatibility
 
-The `RecursiveResolver` trait and listener startup signatures are unchanged. `CachedRecursiveResolver::new` captures the cache present at construction; create a replacement resolver to adopt a replacement cache. `ListenerRuntime.dot_max_connections` provides the shared connection limit for TCP and DoT. `Cli` adds `check_files`; callers constructing it with struct literals must supply that field. Echoic exposes no stable C ABI.
+The `RecursiveResolver` trait and listener startup signatures are unchanged. `CachedRecursiveResolver::new` captures the cache present at construction; create a replacement resolver to adopt a replacement cache. `ListenerRuntime.dot_max_connections` provides the shared connection limit for TCP and DoT. `Cli` adds `check_files`; callers constructing it with struct literals must supply that field. `Config` adds `security`, and `TlsState::load`, `TlsState::load_with_alpn`, and `load_server_config` take `&SecurityConfig`; callers using complete struct literals or calling those functions must supply the new argument. Echoic exposes no stable C ABI.
 
 ## Upstream pacing
 

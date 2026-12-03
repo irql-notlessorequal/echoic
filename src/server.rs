@@ -144,8 +144,13 @@ pub async fn run_with_logging(
                 .iter()
                 .find(|tls| tls.name == tls_name)
                 .expect("validated tls");
-            let tls_state = TlsState::load(&tls_config.cert, &tls_config.key, listener.protocol)
-                .with_context(|| format!("listener {:?}: failed to load TLS", listener.name))?;
+            let tls_state = TlsState::load(
+                &tls_config.cert,
+                &tls_config.key,
+                listener.protocol,
+                &config.security,
+            )
+            .with_context(|| format!("listener {:?}: failed to load TLS", listener.name))?;
             let tls_state = Arc::new(tls_state);
             match start_dot_listener(listener, service, tls_state.clone()).await {
                 Ok(runtime) => runtime,
@@ -166,8 +171,13 @@ pub async fn run_with_logging(
                 .iter()
                 .find(|tls| tls.name == tls_name)
                 .expect("validated tls");
-            let tls_state = TlsState::load(&tls_config.cert, &tls_config.key, listener.protocol)
-                .with_context(|| format!("listener {:?}: failed to load TLS", listener.name))?;
+            let tls_state = TlsState::load(
+                &tls_config.cert,
+                &tls_config.key,
+                listener.protocol,
+                &config.security,
+            )
+            .with_context(|| format!("listener {:?}: failed to load TLS", listener.name))?;
             let tls_state = Arc::new(tls_state);
             let max_concurrent_requests = listener
                 .limits
@@ -588,10 +598,15 @@ async fn reload_once(
                         .find(|tls| tls.name == *tls_name)
                         .expect("validated tls");
                     let state = Arc::new(
-                        TlsState::load(&tls_config.cert, &tls_config.key, new_listener.protocol)
-                            .with_context(|| {
-                                format!("listener {:?}: failed to load TLS", new_listener.name)
-                            })?,
+                        TlsState::load(
+                            &tls_config.cert,
+                            &tls_config.key,
+                            new_listener.protocol,
+                            &new_config.security,
+                        )
+                        .with_context(|| {
+                            format!("listener {:?}: failed to load TLS", new_listener.name)
+                        })?,
                     );
                     tls_states.insert(key, state.clone());
                     Some(state)

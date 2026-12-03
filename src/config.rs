@@ -90,6 +90,8 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub landing_page: LandingPageConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 impl Config {
@@ -598,6 +600,15 @@ fn private_networks() -> &'static [IpNet] {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum TlsVersion {
+    #[default]
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[serde(rename = "1.3")]
+    Tls13,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -1017,6 +1028,17 @@ impl Default for ServerLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub min_tls_version: TlsVersion,
+    #[serde(default)]
+    pub block_small_curves: bool,
+    #[serde(default)]
+    pub post_quantum: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1238,6 +1260,38 @@ edns_padding_block_size = 128
 
         assert_eq!(config.listeners.len(), 4);
         assert_eq!(config.tls.len(), 1);
+    }
+
+    #[test]
+    fn security_defaults_to_current_behavior() {
+        let config = Config::from_toml_str(MINIMAL_CONFIG).expect("minimal config");
+        assert_eq!(config.security.min_tls_version, TlsVersion::Tls12);
+        assert!(!config.security.block_small_curves);
+        assert!(!config.security.post_quantum);
+    }
+
+    #[test]
+    fn security_accepts_hardening_options() {
+        let config = Config::from_toml_str(&format!(
+            "[security]\nmin_tls_version = '1.3'\nblock_small_curves = true\npost_quantum = true\n{MINIMAL_CONFIG}"
+        ))
+        .expect("security config");
+        assert_eq!(config.security.min_tls_version, TlsVersion::Tls13);
+        assert!(config.security.block_small_curves);
+        assert!(config.security.post_quantum);
+    }
+
+    #[test]
+    fn security_rejects_unknown_fields_and_versions() {
+        for section in [
+            "[security]\nbogus = true\n",
+            "[security]\nmin_tls_version = '1.1'\n",
+        ] {
+            assert!(matches!(
+                Config::from_toml_str(&format!("{section}{MINIMAL_CONFIG}")),
+                Err(ConfigError::Parse { .. })
+            ));
+        }
     }
 
     #[test]
