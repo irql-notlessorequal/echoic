@@ -393,6 +393,93 @@ async fn malformed_dot_message_returns_formerr() {
     server.stop().await;
 }
 
+fn dot_connector() -> TlsConnector {
+    let mut client_config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerifier))
+        .with_no_client_auth();
+    client_config.alpn_protocols = vec![b"dot".to_vec()];
+    TlsConnector::from(Arc::new(client_config))
+}
+
+async fn connect_dot(
+    address: std::net::SocketAddr,
+    connector: &TlsConnector,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(address).await?;
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+    connector.connect(server_name, tcp).await
+}
+
+async fn dot_query(tls: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Message {
+    let mut message = Message::query();
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(
+        Name::from_ascii("example.com.").expect("name"),
+        RecordType::A,
+    ));
+    let bytes = message.to_vec().expect("encode");
+    tls.write_all(&(bytes.len() as u16).to_be_bytes())
+        .await
+        .expect("write len");
+    tls.write_all(&bytes).await.expect("write msg");
+    tls.flush().await.expect("flush");
+
+    let mut len_buf = [0_u8; 2];
+    tls.read_exact(&mut len_buf).await.expect("read len");
+    let len = u16::from_be_bytes(len_buf) as usize;
+    let mut response = vec![0_u8; len];
+    tls.read_exact(&mut response).await.expect("read response");
+    Message::from_vec(&response).expect("decode")
+}
+
+#[tokio::test]
+async fn dot_connection_cap_rejects_until_a_connection_closes() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server = start().await;
+    let address = server.runtime.bound_address;
+    let connector = dot_connector();
+
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(connect_dot(address, &connector).await.expect("held tls"));
+    }
+
+    let ninth = tokio::time::timeout(Duration::from_secs(3), connect_dot(address, &connector))
+        .await
+        .expect("ninth attempt settles");
+    assert!(ninth.is_err(), "ninth connection exceeded the cap");
+
+    drop(held.pop());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut replacement = None;
+    while std::time::Instant::now() < deadline {
+        if let Ok(tls) = connect_dot(address, &connector).await {
+            replacement = Some(tls);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut replacement = replacement.expect("connection after one closed");
+
+    let survivor_response = dot_query(held.first_mut().expect("surviving connection")).await;
+    assert_eq!(
+        survivor_response.metadata.response_code,
+        ResponseCode::NoError
+    );
+    assert_eq!(survivor_response.answers.len(), 1);
+
+    let replacement_response = dot_query(&mut replacement).await;
+    assert_eq!(
+        replacement_response.metadata.response_code,
+        ResponseCode::NoError
+    );
+    assert_eq!(replacement_response.answers.len(), 1);
+
+    server.stop().await;
+}
+
 #[derive(Debug)]
 struct NoVerifier;
 
