@@ -71,9 +71,8 @@ struct ListenerUpdate {
     address: std::net::SocketAddr,
     query_state: Arc<ListenerQueryState>,
     tls_state: Option<Arc<TlsState>>,
-    dot_max_connections: Option<usize>,
+    max_connections: Option<usize>,
     doh_runtime: Option<Arc<ArcSwap<DohRuntimeState>>>,
-    doh_max_connections: Option<usize>,
     dscp: Option<u8>,
 }
 
@@ -662,14 +661,16 @@ async fn reload_once(
                 None
             };
 
-            let dot_max_connections =
-                if matches!(new_listener.protocol, Protocol::Tcp | Protocol::Dot)
-                    && old_limits.is_none_or(|old| old.max_connections != limits.max_connections)
-                {
-                    Some(limits.max_connections.expect("stream connection limit") as usize)
-                } else {
-                    None
-                };
+            let max_connections_limit = if matches!(
+                new_listener.protocol,
+                Protocol::Tcp | Protocol::Dot | Protocol::Doh
+            ) && old_limits
+                .is_none_or(|old| old.max_connections != limits.max_connections)
+            {
+                Some(limits.max_connections.expect("stream connection limit") as usize)
+            } else {
+                None
+            };
 
             let doh_runtime = if new_listener.protocol == Protocol::Doh {
                 let max_concurrent_requests =
@@ -697,23 +698,14 @@ async fn reload_once(
                 None
             };
 
-            let doh_max_connections = if new_listener.protocol == Protocol::Doh
-                && old_limits.is_none_or(|old| old.max_connections != limits.max_connections)
-            {
-                Some(limits.max_connections.expect("stream connection limit") as usize)
-            } else {
-                None
-            };
-
             updates.push(ListenerUpdate {
                 name: new_listener.name.clone(),
                 protocol: new_listener.protocol,
                 address: new_listener.address,
                 query_state: Arc::new(state),
                 tls_state,
-                dot_max_connections,
+                max_connections: max_connections_limit,
                 doh_runtime,
-                doh_max_connections,
                 dscp: new_listener.dscp,
             });
         }
@@ -786,8 +778,8 @@ async fn reload_once(
                 tracing::warn!(listener = %update.name, "listener dscp changed; restart required");
                 listener_changes = true;
             }
-            if let Some(new_limit) = update.dot_max_connections
-                && let Some(existing) = &runtime.dot_max_connections
+            if let Some(new_limit) = update.max_connections
+                && let Some(existing) = &runtime.max_connections
             {
                 let old_limit = previous_max_connections(&current_config, update, new_limit);
                 adjust_semaphore(&existing.load_full(), old_limit, new_limit);
@@ -803,12 +795,6 @@ async fn reload_once(
                     new_state.max_concurrent_requests,
                 );
                 existing.store(new_state);
-            }
-            if let Some(new_limit) = update.doh_max_connections
-                && let Some(existing) = &runtime.doh_max_connections
-            {
-                let old_limit = previous_max_connections(&current_config, update, new_limit);
-                adjust_semaphore(&existing.load_full(), old_limit, new_limit);
             }
         }
     }

@@ -179,10 +179,9 @@ pub(crate) async fn start_stream_listener(
         token,
         query_state,
         tls_state: tls_state_swap,
-        dscp: listener.dscp,
+        startup_dscp: listener.dscp,
         configured_dscp: listener.dscp,
-        dot_max_connections: Some(max_connections_state),
-        doh_max_connections: None,
+        max_connections: Some(max_connections_state),
         doh_runtime: None,
         task,
     })

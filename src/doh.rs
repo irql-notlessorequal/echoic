@@ -383,11 +383,10 @@ pub async fn start_doh_listener(
         token,
         query_state,
         tls_state: tls_state_swap,
-        dscp: listener.dscp,
+        startup_dscp: listener.dscp,
         configured_dscp: listener.dscp,
-        dot_max_connections: None,
         doh_runtime: Some(doh_runtime),
-        doh_max_connections: Some(max_connections_state),
+        max_connections: Some(max_connections_state),
         task,
     })
 }

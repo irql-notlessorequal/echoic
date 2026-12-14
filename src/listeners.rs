@@ -59,18 +59,16 @@ pub struct ListenerRuntime {
     pub token: CancellationToken,
     pub query_state: Arc<ArcSwap<ListenerQueryState>>,
     pub tls_state: Arc<ArcSwap<Option<Arc<crate::tls::TlsState>>>>,
-    /// Connection capacity shared by TCP and DoT listener implementations.
-    pub dot_max_connections: Option<Arc<ArcSwap<Arc<tokio::sync::Semaphore>>>>,
+    pub max_connections: Option<Arc<ArcSwap<Arc<tokio::sync::Semaphore>>>>,
     pub doh_runtime: Option<Arc<ArcSwap<crate::doh::DohRuntimeState>>>,
-    pub doh_max_connections: Option<Arc<ArcSwap<Arc<tokio::sync::Semaphore>>>>,
-    pub dscp: Option<u8>,
+    pub startup_dscp: Option<u8>,
     pub configured_dscp: Option<u8>,
     pub task: JoinHandle<Result<(), NetError>>,
 }
 
 impl ListenerRuntime {
     pub fn observe_dscp(&mut self, new_dscp: Option<u8>) -> bool {
-        let changed = new_dscp != self.dscp && new_dscp != self.configured_dscp;
+        let changed = new_dscp != self.startup_dscp && new_dscp != self.configured_dscp;
         self.configured_dscp = new_dscp;
         changed
     }
@@ -131,11 +129,10 @@ pub async fn start_listener(
             token,
             query_state,
             tls_state: Arc::new(ArcSwap::from_pointee(None)),
-            dscp: listener.dscp,
+            startup_dscp: listener.dscp,
             configured_dscp: listener.dscp,
-            dot_max_connections: None,
+            max_connections: None,
             doh_runtime: None,
-            doh_max_connections: None,
             task,
         })
     }
