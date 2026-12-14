@@ -985,6 +985,51 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 1);
     }
 
+    #[tokio::test]
+    #[ignore]
+    async fn bench_reload_with_large_rpz() {
+        use std::time::Instant;
+
+        let directory = tempdir().unwrap();
+        let config_path = directory.path().join("echoic.toml");
+        let rpz_path = directory.path().join("block.rpz");
+        let mut rpz = String::from(
+            "$TTL 300\n@ IN SOA localhost. root.localhost. 1 1h 15m 30d 2h\n@ IN NS localhost.\n",
+        );
+        for index in 0..200_000_usize {
+            rpz.push_str(&format!("host{index}.example. CNAME .\n"));
+        }
+        fs::write(&rpz_path, &rpz).unwrap();
+        let config_source = "[logging]\nlevel = \"debug\"\n[dnssec]\nenabled = false\n[blocklist]\nrpz_paths = ['block.rpz']\n[[listeners]]\nname = 'test'\nprotocol = 'udp'\naddress = '127.0.0.1:0'";
+        fs::write(&config_path, config_source).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let resolver = build_recursor(&config).unwrap();
+        let signature = recursor_signature(&config).unwrap();
+        let ctx = ReloadContext {
+            upstream: UpstreamPacer::new(
+                config.recursor.upstream_limits.clone(),
+                Arc::new(Stats::default()),
+            ),
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            config_path: Some(config_path),
+            recursor_signature: Mutex::new(signature),
+            resolver: RecursorHandle::new(resolver),
+            cache_handle: Arc::new(ArcSwap::from_pointee(None)),
+            inflight: Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(1)))),
+            runtimes: Arc::new(Mutex::new(Vec::new())),
+            logging_reload: None,
+            limiters: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            reload_once(&ctx, tx.clone()).await.unwrap();
+            samples.push(started.elapsed().as_millis());
+        }
+        eprintln!("reload_large_rpz_ms={samples:?}");
+    }
+
     #[test]
     fn recursor_signature_tracks_file_contents_and_read_errors() {
         let directory = tempdir().unwrap();

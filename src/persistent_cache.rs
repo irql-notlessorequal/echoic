@@ -920,4 +920,72 @@ mod tests {
             .count();
         assert_eq!(quarantined, 2);
     }
+
+    #[test]
+    #[ignore]
+    fn bench_load_100k_entries() {
+        use std::time::Instant;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.bin");
+        let mut cfg = config(true, false, Some(path.clone()));
+        cfg.max_entries = 100_000;
+        let key0 = CacheKey {
+            name: Name::from_ascii("host0.example.").unwrap(),
+            qtype: RecordType::A,
+            qclass: DNSClass::IN,
+            dnssec_ok: false,
+        };
+        {
+            let cache = PersistentDnsCache::new(&cfg);
+            let now = SystemTime::now();
+            for index in 0..100_000_usize {
+                let name = Name::from_ascii(format!("host{index}.example.")).unwrap();
+                let mut answer = message();
+                answer.add_answer(hickory_server::proto::rr::Record::from_rdata(
+                    name.clone(),
+                    60,
+                    hickory_server::proto::rr::RData::A(hickory_server::proto::rr::rdata::A::new(
+                        192, 0, 2, 1,
+                    )),
+                ));
+                cache.insert(
+                    CacheKey {
+                        name,
+                        qtype: RecordType::A,
+                        qclass: DNSClass::IN,
+                        dnssec_ok: false,
+                    },
+                    answer,
+                    now,
+                );
+            }
+            cache.flush().unwrap();
+        }
+        let file_bytes = std::fs::metadata(&path).unwrap().len();
+        let rss_before = vm_hwm_kb();
+        let now = SystemTime::now();
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            let loaded = PersistentDnsCache::new(&cfg);
+            std::hint::black_box(loaded.get(&key0, now));
+            samples.push(started.elapsed().as_millis());
+        }
+        eprintln!(
+            "cache_load entries=100000 file_bytes={file_bytes} load_ms={samples:?} vmhwm_before_kb={rss_before} vmhwm_after_kb={}",
+            vm_hwm_kb()
+        );
+    }
+
+    fn vm_hwm_kb() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmHWM:")
+                    .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+            })
+            .unwrap_or(0)
+    }
 }

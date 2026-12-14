@@ -818,6 +818,36 @@ mod tests {
         message
     }
 
+    #[test]
+    #[ignore]
+    fn bench_gate_creation_disabled() {
+        let pacer = UpstreamPacer::new(None, Arc::new(Stats::default()));
+        let bytes = message().to_vec().unwrap();
+        let ip: IpAddr = SERVER_A.parse().unwrap();
+        let started = Instant::now();
+        for _ in 0..200_000 {
+            let gate = pacer.gate(ip, &bytes);
+            std::hint::black_box(&gate);
+        }
+        eprintln!("gate_disabled_elapsed_ms={}", started.elapsed().as_millis());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_register_without_resolution() {
+        let pacer = UpstreamPacer::new(None, Arc::new(Stats::default()));
+        let ip: IpAddr = SERVER_A.parse().unwrap();
+        let request = message();
+        let started = Instant::now();
+        for _ in 0..200_000 {
+            std::hint::black_box(pacer.register(ip, &request));
+        }
+        eprintln!(
+            "register_no_resolution_elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fractional_token_intervals_advance_and_disabled_limits_wake_waiters() {
         let quota = UpstreamQuota { qps: 3, burst: 1 };
