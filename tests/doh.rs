@@ -674,6 +674,224 @@ async fn doh_concurrency_exhaustion_returns_503() {
     stop(child);
 }
 
+struct DohMockResolver;
+
+#[async_trait::async_trait]
+impl echoic::recursor::RecursiveResolver for DohMockResolver {
+    async fn resolve(
+        &self,
+        query: hickory_server::proto::op::Query,
+        _dnssec_ok: bool,
+    ) -> Result<hickory_server::proto::op::Message, hickory_server::resolver::recursor::RecursorError>
+    {
+        let mut response = hickory_server::proto::op::Message::response(
+            0,
+            hickory_server::proto::op::OpCode::Query,
+        );
+        response.add_query(query.clone());
+        response.add_answer(hickory_server::proto::rr::Record::from_rdata(
+            query.name().clone(),
+            60,
+            hickory_server::proto::rr::RData::A(hickory_server::proto::rr::rdata::A::new(
+                192, 0, 2, 10,
+            )),
+        ));
+        Ok(response)
+    }
+
+    fn is_validating(&self) -> bool {
+        false
+    }
+}
+
+async fn start_doh_inprocess() -> echoic::listeners::ListenerRuntime {
+    use arc_swap::ArcSwap;
+    use std::sync::Arc;
+
+    let cert = generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).expect("write cert");
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).expect("write key");
+    std::mem::forget(dir);
+
+    let tls_state = Arc::new(
+        echoic::tls::TlsState::load(
+            &cert_path,
+            &key_path,
+            echoic::config::Protocol::Doh,
+            &echoic::config::SecurityConfig::default(),
+        )
+        .expect("tls"),
+    );
+    let config: echoic::config::Config = toml::from_str(
+        r#"
+[[listeners]]
+name = "doh"
+protocol = "doh"
+address = "127.0.0.1:0"
+tls = "public"
+hostname = "localhost"
+limits = { max_connections = 8, max_concurrent_requests = 8 }
+"#,
+    )
+    .expect("config");
+    let mut listener = config.listeners[0].clone();
+    listener.tls = Some("public".to_string());
+
+    let service = echoic::query::QueryService::new(
+        echoic::recursor::RecursorHandle::new(Arc::new(DohMockResolver)),
+        &listener,
+        Arc::new(echoic::stats::Stats::default()),
+        Arc::new(ArcSwap::from_pointee(Arc::new(
+            tokio::sync::Semaphore::new(16),
+        ))),
+        &config.server_limits,
+        &config.edns,
+        &config.chain,
+        config.policy.refuse_any,
+        false,
+        echoic::rpz::RpzPolicy::empty(),
+    );
+
+    echoic::doh::start_doh_listener(
+        &listener,
+        service,
+        tls_state,
+        8,
+        65_535,
+        8_192,
+        "localhost".to_string(),
+        None,
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )
+    .await
+    .expect("start doh")
+}
+
+fn doh_query_bytes() -> Vec<u8> {
+    use hickory_server::proto::op::Message;
+    use hickory_server::proto::rr::{Name, RecordType};
+
+    let mut message = Message::query();
+    message.metadata.recursion_desired = true;
+    message.add_query(hickory_server::proto::op::Query::query(
+        Name::from_ascii("www.example.").expect("name"),
+        RecordType::A,
+    ));
+    message.to_vec().expect("encode query")
+}
+
+fn assert_dns_answer(body: &[u8]) {
+    use hickory_server::proto::op::ResponseCode;
+    use hickory_server::proto::rr::RData;
+    use std::net::Ipv4Addr;
+
+    let response = hickory_server::proto::op::Message::from_vec(body).expect("decode dns response");
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.answers.iter().any(|record| {
+        matches!(record.data, RData::A(address) if address.0 == Ipv4Addr::new(192, 0, 2, 10))
+    }));
+}
+
+async fn raw_tls_http1_exchange(port: u16, request: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut tls = connect_tls(port).await;
+    tls.write_all(request).await.expect("write request");
+    let mut response = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut chunk))
+            .await
+            .expect("read response");
+        let read = read.expect("read response");
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+    }
+    response
+}
+
+fn split_http_response(raw: &[u8]) -> (String, &[u8]) {
+    let separator = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header terminator");
+    (
+        String::from_utf8_lossy(&raw[..separator]).into_owned(),
+        &raw[separator + 4..],
+    )
+}
+
+#[tokio::test]
+async fn doh_resolves_valid_queries_over_http1_and_http2() {
+    use base64::Engine;
+
+    let runtime = start_doh_inprocess().await;
+    let port = runtime.bound_address.port();
+    let query_bytes = doh_query_bytes();
+
+    // HTTP/1.1 POST.
+    let mut request = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        query_bytes.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&query_bytes);
+    let raw = raw_tls_http1_exchange(port, &request).await;
+    let (headers, body) = split_http_response(&raw);
+    assert!(headers.starts_with("HTTP/1.1 200"), "headers: {headers}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("application/dns-message")
+    );
+    assert_dns_answer(body);
+
+    // HTTP/1.1 GET with unpadded base64url.
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&query_bytes);
+    let request = format!(
+        "GET /dns-query?dns={encoded} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let raw = raw_tls_http1_exchange(port, &request).await;
+    let (headers, body) = split_http_response(&raw);
+    assert!(headers.starts_with("HTTP/1.1 200"), "headers: {headers}");
+    assert_dns_answer(body);
+
+    // HTTP/2 POST through reqwest.
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .resolve("localhost", runtime.bound_address)
+        .build()
+        .expect("client");
+    let response = client
+        .post(format!("https://localhost:{port}/dns-query"))
+        .header("content-type", "application/dns-message")
+        .body(query_bytes.clone())
+        .send()
+        .await
+        .expect("http2 post");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/dns-message")
+    );
+    let body = response.bytes().await.expect("http2 body");
+    assert_dns_answer(&body);
+
+    runtime.token.cancel();
+    let _ = runtime.task.await;
+}
+
 async fn connect_tls(port: u16) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     use std::sync::Arc;
     use tokio_rustls::TlsConnector;
