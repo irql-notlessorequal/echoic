@@ -316,7 +316,7 @@ async fn dot_rejects_without_alpn_when_required() {
     server.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handshake_timeout_closes_silent_client() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = start_with_settings(false, Duration::from_secs(1), Duration::from_secs(1)).await;
@@ -324,7 +324,7 @@ async fn handshake_timeout_closes_silent_client() {
 
     let mut tcp = TcpStream::connect(address).await.expect("tcp");
     let mut byte = [0_u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut byte))
+    let read = tokio::time::timeout(Duration::from_secs(30), tcp.read(&mut byte))
         .await
         .expect("handshake timeout");
     assert!(matches!(read, Ok(0) | Err(_)));

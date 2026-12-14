@@ -16,10 +16,12 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsFd;
+use std::time::Duration;
 
 use socket2::SockRef;
 
 pub(crate) const MAX_DSCP: u8 = 63;
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DSCP_SHIFT: u32 = 2;
 
 pub fn normalize_ip(address: IpAddr) -> IpAddr {

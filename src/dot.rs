@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ListenerConfig, Protocol};
 use crate::listeners::ListenerRuntime;
-use crate::net::apply_dscp;
+use crate::net::{HANDSHAKE_TIMEOUT, apply_dscp};
 use crate::query::QueryService;
 use crate::tls::TlsState;
 
@@ -199,10 +199,8 @@ async fn handle_connection(
     tls_state: Arc<TlsState>,
     token: CancellationToken,
 ) {
-    let handshake = tokio::time::timeout(
-        service.query_timeout(),
-        tls_state.acceptor().accept(tcp_stream),
-    );
+    let handshake =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, tls_state.acceptor().accept(tcp_stream));
     let tls_stream = match tokio::select! {
         _ = token.cancelled() => return,
         result = handshake => result,
@@ -300,9 +298,13 @@ async fn handle_dns_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             reader.read_exact(&mut bytes).await?;
             Ok::<_, std::io::Error>(bytes)
         };
-        let read = tokio::time::timeout(service.idle_timeout(), read);
         tokio::pin!(read);
+        let mut read_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let bytes = loop {
+            if queries.len() < MAX_CONNECTION_QUERIES && read_deadline.is_none() {
+                let idle_timeout = service.idle_timeout();
+                read_deadline = Some(Box::pin(tokio::time::sleep(idle_timeout)));
+            }
             tokio::select! {
                 biased;
                 _ = token.cancelled() => break 'connection,
@@ -314,34 +316,52 @@ async fn handle_dns_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
                 result = &mut read, if queries.len() < MAX_CONNECTION_QUERIES => {
                     match result {
-                        Ok(Ok(bytes)) => break bytes,
+                        Ok(bytes) => break bytes,
                         _ => break 'connection,
                     }
                 }
+                _ = async {
+                    match read_deadline.as_mut() {
+                        Some(deadline) => deadline.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if queries.len() < MAX_CONNECTION_QUERIES => break 'connection,
             }
         };
-        let service = service.clone();
-        let response_handle = response_handle.clone();
-        queries.spawn(async move {
-            let started = std::time::Instant::now();
-            match Request::from_bytes(bytes.clone(), src_addr, protocol) {
-                Ok(request) => {
-                    service
-                        .handle_request::<_, TokioTime>(&request, response_handle)
+        let started = std::time::Instant::now();
+        let service_for_query = service.clone();
+        let response_handle_for_query = response_handle.clone();
+        match Request::from_bytes(bytes.clone(), src_addr, protocol) {
+            Ok(request) => {
+                queries.spawn(async move {
+                    service_for_query
+                        .handle_request::<_, TokioTime>(&request, response_handle_for_query)
                         .await;
-                }
-                Err(_) => {
-                    let mut decoder = BinDecoder::new(&bytes);
-                    if let Ok(header) = Header::read(&mut decoder) {
-                        let queries = Queries::read(&mut decoder, header.counts.queries as usize)
-                            .unwrap_or_else(|_| empty_queries());
-                        service
-                            .handle_malformed(src_addr, header, queries, response_handle, started)
-                            .await;
+                });
+            }
+            Err(_) => {
+                let mut decoder = BinDecoder::new(&bytes);
+                match Header::read(&mut decoder) {
+                    Ok(header) => {
+                        let malformed_queries =
+                            Queries::read(&mut decoder, header.counts.queries as usize)
+                                .unwrap_or_else(|_| empty_queries());
+                        queries.spawn(async move {
+                            service_for_query
+                                .handle_malformed(
+                                    src_addr,
+                                    header,
+                                    malformed_queries,
+                                    response_handle_for_query,
+                                    started,
+                                )
+                                .await;
+                        });
                     }
+                    Err(_) => break 'connection,
                 }
             }
-        });
+        }
     }
     while queries.join_next().await.is_some() {}
     drop(response_handle);
