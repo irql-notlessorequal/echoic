@@ -44,6 +44,7 @@ const DEFAULT_MAX_UDP_PAYLOAD: u16 = 1232;
 const DEFAULT_MAX_DOH_BODY: usize = 65_535;
 const DEFAULT_MAX_DOH_URI: usize = 8_192;
 const MAX_DOH_URI_LIMIT: usize = 65_536;
+const MAX_CONFIG_DURATION: Duration = Duration::from_secs(86_400);
 const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
 const DEFAULT_MAX_INFLIGHT_QUERIES: usize = 2_048;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -417,6 +418,16 @@ impl Config {
         {
             errors.push("dnssec.validation_cache_size must be greater than zero".to_owned());
         }
+        if self.dnssec.nsec3_soft_iteration_limit == Some(0) {
+            errors.push(
+                "dnssec.nsec3_soft_iteration_limit must be greater than zero when set".to_owned(),
+            );
+        }
+        if self.dnssec.nsec3_hard_iteration_limit == Some(0) {
+            errors.push(
+                "dnssec.nsec3_hard_iteration_limit must be greater than zero when set".to_owned(),
+            );
+        }
         if let (Some(soft), Some(hard)) = (
             self.dnssec.nsec3_soft_iteration_limit,
             self.dnssec.nsec3_hard_iteration_limit,
@@ -467,6 +478,18 @@ impl Config {
         }
         if self.cache.stale_ttl.is_zero() {
             errors.push("cache.stale_ttl must be greater than zero".to_owned());
+        }
+        for (name, duration) in [
+            ("flush_interval", self.cache.flush_interval),
+            ("max_ttl", self.cache.max_ttl),
+            ("stale_ttl", self.cache.stale_ttl),
+        ] {
+            if duration > MAX_CONFIG_DURATION {
+                errors.push(format!(
+                    "cache.{name} must not exceed {}s",
+                    MAX_CONFIG_DURATION.as_secs()
+                ));
+            }
         }
     }
     fn validate_landing_page(&self, errors: &mut Vec<String>) {
@@ -521,8 +544,13 @@ impl Config {
                 "server_limits.max_doh_uri must be between 1 and {MAX_DOH_URI_LIMIT}"
             ));
         }
-        if self.server_limits.max_inflight_queries == 0 {
-            errors.push("server_limits.max_inflight_queries must be greater than zero".to_owned());
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS)
+            .contains(&self.server_limits.max_inflight_queries)
+        {
+            errors.push(format!(
+                "server_limits.max_inflight_queries must be between 1 and {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            ));
         }
         if self.server_limits.query_timeout.is_zero() {
             errors.push("server_limits.query_timeout must be greater than zero".to_owned());
@@ -532,6 +560,18 @@ impl Config {
         }
         if self.server_limits.shutdown_grace.is_zero() {
             errors.push("server_limits.shutdown_grace must be greater than zero".to_owned());
+        }
+        for (name, duration) in [
+            ("query_timeout", self.server_limits.query_timeout),
+            ("idle_timeout", self.server_limits.idle_timeout),
+            ("shutdown_grace", self.server_limits.shutdown_grace),
+        ] {
+            if duration > MAX_CONFIG_DURATION {
+                errors.push(format!(
+                    "server_limits.{name} must not exceed {}s",
+                    MAX_CONFIG_DURATION.as_secs()
+                ));
+            }
         }
     }
 }
@@ -1273,6 +1313,25 @@ edns_padding_block_size = 128
         assert_eq!(config.listeners.len(), 4);
         assert_eq!(config.tls.len(), 1);
         assert!(!config.cache.persistent);
+    }
+
+    #[test]
+    fn rejects_zero_nsec3_limits_and_oversized_durations() {
+        let zero_soft = format!("[dnssec]\nnsec3_soft_iteration_limit = 0\n{MINIMAL_CONFIG}");
+        let error = Config::from_toml_str(&zero_soft).expect_err("zero soft limit");
+        assert_eq!(
+            error.to_string().contains("nsec3_soft_iteration_limit"),
+            true
+        );
+
+        let long_timeout = format!("[server_limits]\nquery_timeout = '90000s'\n{MINIMAL_CONFIG}");
+        let error = Config::from_toml_str(&long_timeout).expect_err("oversized timeout");
+        assert!(error.to_string().contains("query_timeout must not exceed"));
+
+        let huge_inflight = format!(
+            "[server_limits]\nmax_inflight_queries = 999999999999999999999\n{MINIMAL_CONFIG}"
+        );
+        assert!(Config::from_toml_str(&huge_inflight).is_err());
     }
 
     #[test]

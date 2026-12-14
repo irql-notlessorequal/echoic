@@ -96,6 +96,22 @@ fn previous_max_connections(config: &Config, update: &ListenerUpdate, fallback: 
         .unwrap_or(fallback)
 }
 
+fn warn_unreferenced_tls(config: &Config) {
+    let referenced: std::collections::HashSet<&str> = config
+        .listeners
+        .iter()
+        .filter_map(|listener| listener.tls.as_deref())
+        .collect();
+    for tls in &config.tls {
+        if !referenced.contains(tls.name.as_str()) {
+            tracing::warn!(
+                tls = %tls.name,
+                "TLS entry is not referenced by any listener"
+            );
+        }
+    }
+}
+
 fn adjust_semaphore(semaphore: &Semaphore, old_limit: usize, new_limit: usize) {
     match new_limit.cmp(&old_limit) {
         std::cmp::Ordering::Greater => semaphore.add_permits(new_limit - old_limit),
@@ -115,6 +131,7 @@ pub async fn run_with_logging(
     config_path: Option<PathBuf>,
     logging_reload: Option<ReloadHandle>,
 ) -> anyhow::Result<()> {
+    warn_unreferenced_tls(&config);
     install_crypto_provider();
     let shutdown = shutdown_signal()?;
     #[cfg(unix)]
@@ -506,6 +523,7 @@ async fn reload_once(
 
     let current_config = ctx.config.load_full();
     let new_config = Config::load(config_path)?;
+    warn_unreferenced_tls(&new_config);
     let new_filter = build_filter(&new_config.logging)?;
 
     let signature = recursor_signature(&new_config)?;
