@@ -71,10 +71,39 @@ struct ListenerUpdate {
     address: std::net::SocketAddr,
     query_state: Arc<ListenerQueryState>,
     tls_state: Option<Arc<TlsState>>,
-    dot_max_connections: Option<Arc<ArcSwap<Arc<Semaphore>>>>,
+    dot_max_connections: Option<usize>,
     doh_runtime: Option<Arc<ArcSwap<DohRuntimeState>>>,
-    doh_max_connections: Option<Arc<ArcSwap<Arc<Semaphore>>>>,
+    doh_max_connections: Option<usize>,
     dscp: Option<u8>,
+}
+
+fn previous_max_connections(config: &Config, update: &ListenerUpdate, fallback: usize) -> usize {
+    config
+        .listeners
+        .iter()
+        .find(|listener| {
+            listener.name == update.name
+                && listener.protocol == update.protocol
+                && listener.address == update.address
+        })
+        .map(|listener| {
+            listener
+                .limits
+                .effective(listener.protocol)
+                .max_connections
+                .expect("stream connection limit") as usize
+        })
+        .unwrap_or(fallback)
+}
+
+fn adjust_semaphore(semaphore: &Semaphore, old_limit: usize, new_limit: usize) {
+    match new_limit.cmp(&old_limit) {
+        std::cmp::Ordering::Greater => semaphore.add_permits(new_limit - old_limit),
+        std::cmp::Ordering::Less => {
+            semaphore.forget_permits(old_limit - new_limit);
+        }
+        std::cmp::Ordering::Equal => {}
+    }
 }
 
 pub async fn run(config: Config) -> anyhow::Result<()> {
@@ -619,11 +648,7 @@ async fn reload_once(
                 if matches!(new_listener.protocol, Protocol::Tcp | Protocol::Dot)
                     && old_limits.is_none_or(|old| old.max_connections != limits.max_connections)
                 {
-                    let max_connections =
-                        limits.max_connections.expect("stream connection limit") as usize;
-                    Some(Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(
-                        max_connections,
-                    )))))
+                    Some(limits.max_connections.expect("stream connection limit") as usize)
                 } else {
                     None
                 };
@@ -634,13 +659,7 @@ async fn reload_once(
                 let concurrency = old_runtime
                     .doh_runtime
                     .as_ref()
-                    .map(|runtime| runtime.load_full())
-                    .filter(|runtime| {
-                        old_limits.is_some_and(|old| {
-                            old.max_concurrent_requests == limits.max_concurrent_requests
-                        }) && runtime.max_concurrent_requests == max_concurrent_requests
-                    })
-                    .map(|runtime| runtime.concurrency.clone())
+                    .map(|runtime| runtime.load_full().concurrency.clone())
                     .unwrap_or_else(|| Arc::new(Semaphore::new(max_concurrent_requests)));
                 let (landing_css, landing_css_etag) =
                     crate::doh::landing_css_state(landing_css.clone());
@@ -663,11 +682,7 @@ async fn reload_once(
             let doh_max_connections = if new_listener.protocol == Protocol::Doh
                 && old_limits.is_none_or(|old| old.max_connections != limits.max_connections)
             {
-                let max_connections =
-                    limits.max_connections.expect("stream connection limit") as usize;
-                Some(Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(
-                    max_connections,
-                )))))
+                Some(limits.max_connections.expect("stream connection limit") as usize)
             } else {
                 None
             };
@@ -703,15 +718,15 @@ async fn reload_once(
         (updates, listener_changes)
     };
 
-    let new_inflight = if new_config.server_limits.max_inflight_queries
-        != current_config.server_limits.max_inflight_queries
-    {
-        Some(Arc::new(Semaphore::new(
-            new_config.server_limits.max_inflight_queries,
-        )))
-    } else {
-        None
-    };
+    let inflight_limit_changed = new_config.server_limits.max_inflight_queries
+        != current_config.server_limits.max_inflight_queries;
+
+    if recursor_changed && let Some(cache) = &new_cache {
+        cache
+            .clear_async()
+            .await
+            .context("failed to clear persistent cache")?;
+    }
 
     if let Some(handle) = &ctx.logging_reload {
         handle
@@ -720,20 +735,19 @@ async fn reload_once(
     }
 
     if recursor_changed {
-        if let Some(cache) = &new_cache {
-            cache
-                .clear_async()
-                .await
-                .context("failed to clear persistent cache")?;
-        }
         ctx.cache_handle.store(Arc::new(new_cache));
     }
 
     if let Some(resolver) = new_resolver {
         ctx.resolver.store(resolver);
     }
-    if let Some(inflight) = new_inflight {
-        ctx.inflight.store(Arc::new(inflight));
+    if inflight_limit_changed {
+        let semaphore = ctx.inflight.load_full();
+        adjust_semaphore(
+            &semaphore,
+            current_config.server_limits.max_inflight_queries,
+            new_config.server_limits.max_inflight_queries,
+        );
     }
 
     ctx.upstream
@@ -754,20 +768,29 @@ async fn reload_once(
                 tracing::warn!(listener = %update.name, "listener dscp changed; restart required");
                 listener_changes = true;
             }
-            if let Some(max_connections) = &update.dot_max_connections
+            if let Some(new_limit) = update.dot_max_connections
                 && let Some(existing) = &runtime.dot_max_connections
             {
-                existing.store(max_connections.load().clone());
+                let old_limit = previous_max_connections(&current_config, update, new_limit);
+                adjust_semaphore(&existing.load_full(), old_limit, new_limit);
             }
             if let Some(doh_runtime) = &update.doh_runtime
                 && let Some(existing) = &runtime.doh_runtime
             {
-                existing.store(doh_runtime.load_full());
+                let new_state = doh_runtime.load_full();
+                let old_state = existing.load_full();
+                adjust_semaphore(
+                    &old_state.concurrency,
+                    old_state.max_concurrent_requests,
+                    new_state.max_concurrent_requests,
+                );
+                existing.store(new_state);
             }
-            if let Some(max_connections) = &update.doh_max_connections
+            if let Some(new_limit) = update.doh_max_connections
                 && let Some(existing) = &runtime.doh_max_connections
             {
-                existing.store(max_connections.load().clone());
+                let old_limit = previous_max_connections(&current_config, update, new_limit);
+                adjust_semaphore(&existing.load_full(), old_limit, new_limit);
             }
         }
     }
@@ -935,6 +958,18 @@ mod tests {
 
     use crate::persistent_cache::{CacheKey, PersistentDnsCache};
     use crate::recursor::build_recursor;
+
+    #[test]
+    fn semaphore_adjustment_moves_the_limit_and_converges_after_release() {
+        let semaphore = Arc::new(Semaphore::new(2));
+        let held = semaphore.clone().try_acquire_owned().expect("permit");
+        adjust_semaphore(&semaphore, 2, 4);
+        assert_eq!(semaphore.available_permits(), 3);
+        adjust_semaphore(&semaphore, 4, 1);
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(held);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
 
     #[test]
     fn recursor_signature_tracks_file_contents_and_read_errors() {
