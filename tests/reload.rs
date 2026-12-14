@@ -141,7 +141,7 @@ fn presented_cert_fingerprint(address: SocketAddr) -> Option<String> {
         .stdin
         .take()
         .expect("x509 stdin")
-        .write_all(text[begin..end].as_bytes())
+        .write_all(&text.as_bytes()[begin..end])
         .expect("write certificate");
     let output = child.wait_with_output().expect("openssl x509 output");
     let fingerprint = String::from_utf8_lossy(&output.stdout);
