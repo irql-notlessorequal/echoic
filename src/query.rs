@@ -1602,17 +1602,24 @@ fn negative_from_authority_data(
 }
 
 fn order_cname_chain(answers: &mut [Record], query_name: &Name) {
-    use hickory_server::proto::rr::{LowerName, RData};
+    use hickory_server::proto::rr::RData;
+
+    if !answers
+        .iter()
+        .any(|record| matches!(record.data, RData::CNAME(_)))
+    {
+        return;
+    }
 
     let mut chain = Vec::new();
-    let mut current = LowerName::new(query_name);
+    let mut current = query_name.clone();
     while chain.len() < answers.len() && !chain.contains(&current) {
         chain.push(current.clone());
         let target = answers.iter().find_map(|record| {
-            if LowerName::new(&record.name) == current
+            if record.name == current
                 && let RData::CNAME(target) = &record.data
             {
-                return Some(LowerName::new(&target.0));
+                return Some(target.0.clone());
             }
             None
         });
@@ -1622,10 +1629,9 @@ fn order_cname_chain(answers: &mut [Record], query_name: &Name) {
         current = target;
     }
     answers.sort_by_cached_key(|record| {
-        let owner = LowerName::new(&record.name);
         chain
             .iter()
-            .position(|name| *name == owner)
+            .position(|name| *name == record.name)
             .unwrap_or(chain.len())
     });
 }

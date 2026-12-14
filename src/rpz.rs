@@ -13,8 +13,9 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -33,12 +34,52 @@ pub enum RpzAction {
     LocalData(Arc<[Record]>),
 }
 
-fn merge_local_data(existing: &mut RpzAction, action: RpzAction) {
-    if let (RpzAction::LocalData(existing), RpzAction::LocalData(new)) = (existing, action) {
-        let mut records = Vec::with_capacity(existing.len() + new.len());
-        records.extend(existing.iter().cloned());
-        records.extend(new.iter().cloned());
-        *existing = Arc::from(records);
+fn action_kind(action: &RpzAction) -> &'static str {
+    match action {
+        RpzAction::Nxdomain => "nxdomain",
+        RpzAction::Nodata => "nodata",
+        RpzAction::Passthru => "passthru",
+        RpzAction::Drop => "drop",
+        RpzAction::TcpOnly => "tcp-only",
+        RpzAction::Redirect(_, _) => "redirect",
+        RpzAction::LocalData(_) => "local-data",
+    }
+}
+
+fn merge_or_keep_first(trigger: &LowerName, existing: &mut RpzAction, action: RpzAction) {
+    if matches!(existing, RpzAction::LocalData(_)) && matches!(action, RpzAction::LocalData(_)) {
+        let (RpzAction::LocalData(existing_records), RpzAction::LocalData(new_records)) =
+            (&mut *existing, &action)
+        else {
+            unreachable!("checked both actions hold local data");
+        };
+        let mut records: Vec<Record> = existing_records.iter().cloned().collect();
+        for record in new_records.iter() {
+            if !records.contains(record) {
+                records.push(record.clone());
+            }
+        }
+        *existing_records = Arc::from(records);
+        return;
+    }
+    tracing::warn!(
+        trigger = %trigger,
+        kept = action_kind(existing),
+        ignored = action_kind(&action),
+        "conflicting RPZ actions for one name; keeping the first definition"
+    );
+}
+
+fn insert_action(
+    actions: &mut HashMap<LowerName, RpzAction>,
+    trigger: LowerName,
+    action: RpzAction,
+) {
+    match actions.get_mut(&trigger) {
+        Some(existing) => merge_or_keep_first(&trigger, existing, action),
+        None => {
+            actions.insert(trigger, action);
+        }
     }
 }
 
@@ -70,7 +111,12 @@ impl RpzPolicy {
         let drop_target = Name::from_str("rpz-drop.").expect("valid RPZ drop target");
         let tcp_only_target = Name::from_str("rpz-tcp-only.").expect("valid RPZ TCP-only target");
 
+        let mut seen_paths = HashSet::new();
         for path in paths {
+            if !seen_paths.insert(path.clone()) {
+                tracing::warn!(path = %path.display(), "duplicate RPZ path ignored");
+                continue;
+            }
             let contents = fs::read_to_string(path)
                 .with_context(|| format!("failed to read RPZ {}", path.display()))?;
             let (parsed_origin, records) = Parser::new(
@@ -157,15 +203,9 @@ impl RpzPolicy {
                             anyhow::anyhow!("invalid RPZ wildcard {trigger_name}: {error}")
                         })?
                     };
-                    if let Some(existing) = wildcards.get_mut(&suffix) {
-                        merge_local_data(existing, action);
-                    } else {
-                        wildcards.insert(suffix, action);
-                    }
-                } else if let Some(existing) = exact.get_mut(&trigger) {
-                    merge_local_data(existing, action);
+                    insert_action(&mut wildcards, suffix, action);
                 } else {
-                    exact.insert(trigger, action);
+                    insert_action(&mut exact, trigger, action);
                 }
             }
         }
@@ -174,9 +214,15 @@ impl RpzPolicy {
     }
 
     pub fn evaluate(&self, name: &Name) -> Option<RpzAction> {
+        if self.exact.is_empty() && self.wildcards.is_empty() {
+            return None;
+        }
         let lower = LowerName::new(name);
         if let Some(action) = self.exact.get(&lower) {
             return Some(action.clone());
+        }
+        if self.wildcards.is_empty() {
+            return None;
         }
 
         let mut suffix = name.base_name();
@@ -193,8 +239,6 @@ impl RpzPolicy {
         None
     }
 }
-
-use std::str::FromStr;
 
 #[cfg(test)]
 mod tests {
@@ -286,5 +330,65 @@ $ORIGIN rpz.local.
                 .evaluate(&Name::from_ascii("notexample.com.").unwrap())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn wildcard_matches_at_any_depth() {
+        let (_dir, paths) = write_policy(
+            r#"
+$ORIGIN rpz.local.
+@ 300 SOA localhost. root.localhost. 1 1h 15m 30d 2h
+@ NS localhost.
+*.example.com.rpz.local. CNAME rpz-drop.
+"#,
+        );
+
+        let policy = RpzPolicy::load(&paths, None).unwrap();
+        assert!(matches!(
+            policy.evaluate(&Name::from_ascii("a.b.example.com.").unwrap()),
+            Some(RpzAction::Drop)
+        ));
+    }
+
+    #[test]
+    fn conflicting_actions_keep_the_first_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.rpz");
+        let second = dir.path().join("second.rpz");
+        std::fs::write(
+            &first,
+            "$ORIGIN rpz.local.\n@ 300 SOA localhost. root.localhost. 1 1h 15m 30d 2h\n@ NS localhost.\nexample.com.rpz.local. CNAME .\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &second,
+            "$ORIGIN rpz.local.\n@ 300 SOA localhost. root.localhost. 1 1h 15m 30d 2h\n@ NS localhost.\nexample.com.rpz.local. 300 IN A 192.0.2.1\n",
+        )
+        .unwrap();
+
+        let policy = RpzPolicy::load(&[first, second], None).unwrap();
+        assert!(matches!(
+            policy.evaluate(&Name::from_ascii("example.com.").unwrap()),
+            Some(RpzAction::Nxdomain)
+        ));
+    }
+
+    #[test]
+    fn duplicate_paths_do_not_duplicate_local_data() {
+        let (_dir, mut paths) = write_policy(
+            r#"
+$ORIGIN rpz.local.
+@ 300 SOA localhost. root.localhost. 1 1h 15m 30d 2h
+@ NS localhost.
+example.com.rpz.local. 300 IN A 192.0.2.1
+"#,
+        );
+        paths.push(paths[0].clone());
+
+        let policy = RpzPolicy::load(&paths, None).unwrap();
+        match policy.evaluate(&Name::from_ascii("example.com.").unwrap()) {
+            Some(RpzAction::LocalData(records)) => assert_eq!(records.len(), 1),
+            other => panic!("expected one local-data record, got {other:?}"),
+        }
     }
 }
