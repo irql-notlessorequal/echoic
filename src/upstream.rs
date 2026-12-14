@@ -18,6 +18,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -113,6 +114,7 @@ struct State {
 
 pub(crate) struct UpstreamPacer {
     state: Mutex<State>,
+    enabled: AtomicBool,
     changed: Notify,
     requests: Mutex<HashMap<RequestKey, Vec<Weak<Resolution>>>>,
     pub stats: Arc<Stats>,
@@ -121,6 +123,7 @@ pub(crate) struct UpstreamPacer {
 impl UpstreamPacer {
     pub fn new(limits: Option<UpstreamLimits>, stats: Arc<Stats>) -> Arc<Self> {
         let now = Instant::now();
+        let enabled = limits.is_some();
         Arc::new(Self {
             state: Mutex::new(State {
                 global: limits
@@ -132,6 +135,7 @@ impl UpstreamPacer {
                 epoch: 0,
                 cleanup: now,
             }),
+            enabled: AtomicBool::new(enabled),
             changed: Notify::new(),
             requests: Mutex::new(HashMap::new()),
             stats,
@@ -170,7 +174,9 @@ impl UpstreamPacer {
             state.global = None;
             state.servers.clear();
         }
+        let enabled = limits.is_some();
         state.limits = limits;
+        self.enabled.store(enabled, AtomicOrdering::Relaxed);
         drop(state);
         self.changed.notify_waiters();
     }
@@ -226,7 +232,26 @@ impl UpstreamPacer {
             .collect()
     }
 
+    fn pacing_enabled(&self) -> bool {
+        self.enabled.load(AtomicOrdering::Relaxed)
+    }
+
+    fn unpaced_permit(self: &Arc<Self>, ip: IpAddr) -> SendPermit {
+        let epoch = self.state.lock().unwrap().epoch;
+        SendPermit {
+            pacer: self.clone(),
+            ip: normalize_ip(ip),
+            epoch,
+            charged: false,
+            sent: false,
+        }
+    }
+
     fn gate(self: &Arc<Self>, ip: IpAddr, bytes: &[u8]) -> PermitFuture {
+        if !self.pacing_enabled() {
+            let permit = self.unpaced_permit(ip);
+            return Box::pin(async move { Some(permit) });
+        }
         let contexts = self.contexts(ip, bytes);
         Box::pin(self.clone().acquire_for(ip, contexts))
     }
