@@ -38,7 +38,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::chain::{CHAIN_BUILD_TIMEOUT, ChainReply, ChainRequest, build_chain};
 use crate::config::{AclConfig, ChainConfig, EdnsConfig, ListenerConfig, Protocol, ServerLimits};
-use crate::dnssec::message_is_bogus;
 use crate::net::normalize_ip;
 use crate::rate_limit::{KeyedRateLimiter, RateKey, keyed_limiter};
 use crate::recursor::{RecursiveResolver, RecursorHandle};
@@ -459,8 +458,13 @@ impl QueryService {
         let validating = ctx.validating;
         message.authorities.extend(chain.take_authorities());
 
+        let examination = if validating {
+            examine_records(&message.answers, &message.authorities)
+        } else {
+            RecordExamination::default()
+        };
         if validating {
-            if message_is_bogus(&message) {
+            if examination.any_bogus {
                 let answer_types = bogus_record_types(&message.answers);
                 let authority_types = bogus_record_types(&message.authorities);
                 self.log_warning(WarningKind::DnssecBogus, || {
@@ -482,20 +486,21 @@ impl QueryService {
                     .await;
             }
 
-            if message
-                .additionals
-                .iter()
-                .any(|record| record.proof.is_bogus())
-            {
-                let record_types = bogus_record_types(&message.additionals);
+            let mut dropped_types = Vec::new();
+            message.additionals.retain(|record| {
+                if record.proof.is_bogus() {
+                    dropped_types.push(record.record_type());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !dropped_types.is_empty() {
                 tracing::debug!(
                     listener = %self.listener_name,
-                    record_types = ?record_types,
+                    record_types = ?dropped_types,
                     "dropping bogus DNSSEC additional records"
                 );
-                message
-                    .additionals
-                    .retain(|record| !record.proof.is_bogus());
             }
         }
 
@@ -510,7 +515,7 @@ impl QueryService {
                 response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             )
-            && message_is_secure(&message);
+            && examination.secure;
 
         message.metadata = metadata;
         self.send_response(response_handle, message, extended_error, &chain, ctx)
@@ -1448,6 +1453,33 @@ fn bogus_record_types(records: &[Record]) -> Vec<RecordType> {
         .collect()
 }
 
+#[derive(Default)]
+struct RecordExamination {
+    any_bogus: bool,
+    secure: bool,
+}
+
+fn examine_records(answers: &[Record], authorities: &[Record]) -> RecordExamination {
+    let mut examination = RecordExamination::default();
+    let mut all_secure = true;
+    let mut answers_secure = !answers.is_empty();
+    for record in answers {
+        examination.any_bogus |= record.proof.is_bogus();
+        let secure = record.proof.is_secure();
+        answers_secure &= secure;
+        all_secure &= secure;
+    }
+    let mut authorities_secure = !authorities.is_empty();
+    for record in authorities {
+        examination.any_bogus |= record.proof.is_bogus();
+        let secure = record.proof.is_secure();
+        authorities_secure &= secure;
+        all_secure &= secure;
+    }
+    examination.secure = all_secure && (answers_secure || authorities_secure);
+    examination
+}
+
 fn message_is_secure(message: &hickory_server::proto::op::Message) -> bool {
     let answers_secure = records_are_secure(&message.answers);
     let authorities_secure = records_are_secure(&message.authorities);
@@ -1538,6 +1570,62 @@ mod tests {
         assert!(!padding_fits_transport(Protocol::Udp, 501, 8, 512));
         assert!(padding_fits_transport(Protocol::Tcp, 501, 8, 512));
         assert!(padding_fits_transport(Protocol::Doh, 501, 8, 512));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_message_examination() {
+        use hickory_server::proto::dnssec::Proof;
+
+        let name = Name::from_ascii("example.com.").unwrap();
+        let mut message = hickory_server::proto::op::Message::response(
+            0,
+            hickory_server::proto::op::OpCode::Query,
+        );
+        for _ in 0..100 {
+            let mut answer = Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(hickory_server::proto::rr::rdata::A::new(192, 0, 2, 1)),
+            );
+            answer.proof = Proof::Secure;
+            message.add_answer(answer);
+            let mut authority = Record::from_rdata(
+                name.clone(),
+                60,
+                RData::NS(hickory_server::proto::rr::rdata::NS(
+                    Name::from_ascii("ns.example.com.").unwrap(),
+                )),
+            );
+            authority.proof = Proof::Secure;
+            message.add_authority(authority);
+            let mut additional = Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(hickory_server::proto::rr::rdata::A::new(192, 0, 2, 2)),
+            );
+            additional.proof = Proof::Indeterminate;
+            message.add_additional(additional);
+        }
+
+        let started = Instant::now();
+        for _ in 0..20_000 {
+            std::hint::black_box(examine_records(&message.answers, &message.authorities));
+            let mut dropped_types = Vec::new();
+            message.additionals.retain(|record| {
+                if record.proof.is_bogus() {
+                    dropped_types.push(record.record_type());
+                    false
+                } else {
+                    true
+                }
+            });
+            std::hint::black_box(dropped_types);
+        }
+        eprintln!(
+            "message_examination_elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
     }
 
     #[test]
