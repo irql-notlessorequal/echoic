@@ -190,9 +190,28 @@ fn padding_requested(request: &Request, state: &ListenerQueryState) -> bool {
             .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some())
 }
 
+const PADDING_OPTION_HEADER_LEN: usize = 4;
+
 fn padding_len(state: &ListenerQueryState, base_len: usize) -> usize {
     let block_size = state.edns_padding_block_size;
-    (block_size - ((base_len + 4) % block_size)) % block_size
+    (block_size - ((base_len + PADDING_OPTION_HEADER_LEN) % block_size)) % block_size
+}
+
+fn udp_payload_cap(request: &Request, state: &ListenerQueryState) -> usize {
+    let cap = request
+        .edns
+        .as_ref()
+        .map(|edns| edns.max_payload().clamp(512, state.max_udp_payload))
+        .unwrap_or(512);
+    usize::from(cap)
+}
+
+fn remaining_timeout(started: Instant, limit: Duration) -> Duration {
+    limit.checked_sub(started.elapsed()).unwrap_or_default()
+}
+
+fn chain_deadline(started: Instant, state: &ListenerQueryState) -> Instant {
+    (started + state.query_timeout).min(Instant::now() + CHAIN_BUILD_TIMEOUT)
 }
 
 fn padding_bytes(state: &ListenerQueryState, len: usize) -> Vec<u8> {
@@ -393,7 +412,7 @@ impl QueryService {
         if self.protocol == Protocol::Udp {
             drop_response(request)
         } else {
-            self.send_status(
+            self.send_status_unrecorded(
                 request,
                 response_handle,
                 response_code,
@@ -417,6 +436,55 @@ impl QueryService {
         state: &ListenerQueryState,
         started: Instant,
     ) -> ResponseInfo {
+        self.send_status_inner(
+            request,
+            response_handle,
+            response_code,
+            extended_error,
+            chain,
+            state,
+            started,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_status_unrecorded<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: R,
+        response_code: ResponseCode,
+        extended_error: Option<ExtendedDnsError>,
+        chain: &ChainReply,
+        state: &ListenerQueryState,
+        started: Instant,
+    ) -> ResponseInfo {
+        self.send_status_inner(
+            request,
+            response_handle,
+            response_code,
+            extended_error,
+            chain,
+            state,
+            started,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_status_inner<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: R,
+        response_code: ResponseCode,
+        extended_error: Option<ExtendedDnsError>,
+        chain: &ChainReply,
+        state: &ListenerQueryState,
+        started: Instant,
+        counted: bool,
+    ) -> ResponseInfo {
         let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.recursion_available = true;
         metadata.response_code = response_code;
@@ -434,6 +502,7 @@ impl QueryService {
             chain,
             state,
             started,
+            counted,
         )
         .await
     }
@@ -516,6 +585,7 @@ impl QueryService {
             &chain,
             state,
             started,
+            true,
         )
         .await
     }
@@ -530,6 +600,7 @@ impl QueryService {
         chain: &ChainReply,
         state: &ListenerQueryState,
         started: Instant,
+        counted: bool,
     ) -> ResponseInfo {
         let metadata = message.metadata;
         let mut edns = response_edns(request, state, self.protocol, extended_error, chain);
@@ -548,10 +619,16 @@ impl QueryService {
                     hickory_server::proto::serialize::binary::BinEncoder::new(&mut bytes);
                 match measurement.destructive_emit(&mut encoder) {
                     Ok(_) => {
-                        edns.options_mut().insert(EdnsOption::Unknown(
-                            EdnsCode::Padding.into(),
-                            padding_bytes(state, padding_len(state, bytes.len())),
-                        ));
+                        let pad_len = padding_len(state, bytes.len());
+                        let fits_udp_cap = self.protocol != Protocol::Udp
+                            || bytes.len() + PADDING_OPTION_HEADER_LEN + pad_len
+                                <= udp_payload_cap(request, state);
+                        if fits_udp_cap {
+                            edns.options_mut().insert(EdnsOption::Unknown(
+                                EdnsCode::Padding.into(),
+                                padding_bytes(state, pad_len),
+                            ));
+                        }
                     }
                     Err(error) => tracing::debug!(%error, "failed to measure DNS response padding"),
                 }
@@ -572,6 +649,7 @@ impl QueryService {
                     state,
                     started,
                     metadata.authentic_data,
+                    counted,
                 );
                 info
             }
@@ -619,6 +697,7 @@ impl QueryService {
             &chain,
             state,
             started,
+            true,
         )
         .await
     }
@@ -645,6 +724,7 @@ impl QueryService {
                         ResponseCode::Refused,
                         &state,
                         started,
+                        false,
                     )
                     .await;
             }
@@ -658,6 +738,7 @@ impl QueryService {
             ResponseCode::FormErr,
             &state,
             started,
+            true,
         )
         .await
     }
@@ -672,6 +753,7 @@ impl QueryService {
         response_code: ResponseCode,
         state: &ListenerQueryState,
         started: Instant,
+        counted: bool,
     ) -> ResponseInfo {
         let mut metadata = header.metadata;
         metadata.message_type = MessageType::Response;
@@ -683,12 +765,13 @@ impl QueryService {
 
         match response_handle.send_response(response).await {
             Ok(info) => {
-                self.stats.record(self.protocol);
-                if response_code == ResponseCode::ServFail {
-                    self.stats.record_servfail();
+                if counted {
+                    self.stats.record(self.protocol);
+                    if response_code == ResponseCode::ServFail {
+                        self.stats.record_servfail();
+                    }
+                    self.stats.record_latency(started.elapsed());
                 }
-
-                self.stats.record_latency(started.elapsed());
                 let elapsed_ms = started.elapsed().as_millis();
                 let query = queries.queries().first();
                 if state.query_names {
@@ -761,6 +844,7 @@ impl QueryService {
             chain,
             state,
             started,
+            true,
         )
         .await
     }
@@ -782,7 +866,7 @@ impl QueryService {
         let target_query =
             hickory_server::proto::op::Query::query(target.clone(), query.query_type());
         let target_response = match tokio::time::timeout(
-            state.query_timeout,
+            remaining_timeout(started, state.query_timeout),
             self.resolver().resolve(target_query, dnssec_ok),
         )
         .await
@@ -917,13 +1001,15 @@ impl QueryService {
         state: &ListenerQueryState,
         started: Instant,
         authentic_data: bool,
+        counted: bool,
     ) {
-        self.stats.record(self.protocol);
-        if response_code == ResponseCode::ServFail {
-            self.stats.record_servfail();
+        if counted {
+            self.stats.record(self.protocol);
+            if response_code == ResponseCode::ServFail {
+                self.stats.record_servfail();
+            }
+            self.stats.record_latency(started.elapsed());
         }
-
-        self.stats.record_latency(started.elapsed());
         let elapsed_ms = started.elapsed().as_millis();
         if state.query_names {
             let query = request.queries.queries().first();
@@ -1154,8 +1240,6 @@ impl QueryService {
             ChainRequest::Omit
         };
         let rate_key = RateKey::from(request.src().ip());
-        let chain_deadline =
-            (started + state.query_timeout).min(Instant::now() + CHAIN_BUILD_TIMEOUT);
         let query = lower_query.original().clone();
 
         if let Some(action) = state.blocklist.evaluate(lower_query.name()) {
@@ -1257,7 +1341,7 @@ impl QueryService {
         }
 
         match tokio::time::timeout(
-            state.query_timeout,
+            remaining_timeout(started, state.query_timeout),
             resolver.resolve_cached(query.clone(), dnssec_ok),
         )
         .await
@@ -1279,7 +1363,7 @@ impl QueryService {
                         query.name(),
                         state,
                         rate_key,
-                        chain_deadline,
+                        chain_deadline(started, state),
                         &resolved.message.authorities,
                     )
                     .await
@@ -1303,7 +1387,7 @@ impl QueryService {
                     error,
                     &chain_request,
                     rate_key,
-                    chain_deadline,
+                    chain_deadline(started, state),
                     state,
                     validating,
                     started,

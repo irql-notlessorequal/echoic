@@ -538,13 +538,13 @@ async fn acl_denial_over_tcp_returns_refused_without_counting_served() {
     assert_eq!(response.metadata.response_code, ResponseCode::Refused);
     let snapshot = server.stats.snapshot();
     assert_eq!(snapshot.acl_denied, 1);
-    assert_eq!(snapshot.tcp, 1);
+    assert_eq!(snapshot.tcp, 0);
 
     server.stop().await;
 }
 
 #[tokio::test]
-async fn rate_limit_refuses_after_burst_and_counts_it() {
+async fn rate_limit_refuses_after_burst_without_counting_served() {
     let config = config_for(Protocol::Tcp, r#"limits = { qps = 1, burst = 1 }"#);
     let server = start_config(&config, false, 16).await;
 
@@ -564,7 +564,7 @@ async fn rate_limit_refuses_after_burst_and_counts_it() {
 
     let snapshot = server.stats.snapshot();
     assert_eq!(snapshot.rate_limited, 1);
-    assert_eq!(snapshot.tcp, 2);
+    assert_eq!(snapshot.tcp, 1);
 
     server.stop().await;
 }

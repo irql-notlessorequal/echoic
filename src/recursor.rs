@@ -413,7 +413,7 @@ impl<P: ConnectionProvider> RecursiveResolver for PacedResolver<P> {
                 result = self.inner.resolve(query, Instant::now(), dnssec_ok) => result,
             }
         }).await;
-        let result = if context.rejected.is_cancelled() {
+        let result = if result.is_err() && context.rejected.is_cancelled() {
             Err(RecursorError::Message(PACING_EXHAUSTED))
         } else {
             result
