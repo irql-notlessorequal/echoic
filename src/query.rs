@@ -182,6 +182,41 @@ pub struct ListenerQueryState {
     pub chain_enabled: bool,
 }
 
+struct CompletionContext<'a> {
+    state: &'a ListenerQueryState,
+    started: Instant,
+    counted: bool,
+}
+
+impl<'a> CompletionContext<'a> {
+    fn new(state: &'a ListenerQueryState, started: Instant, counted: bool) -> Self {
+        Self {
+            state,
+            started,
+            counted,
+        }
+    }
+}
+
+struct ResponseContext<'a> {
+    request: &'a Request,
+    completion: CompletionContext<'a>,
+}
+
+impl<'a> ResponseContext<'a> {
+    fn new(
+        request: &'a Request,
+        state: &'a ListenerQueryState,
+        started: Instant,
+        counted: bool,
+    ) -> Self {
+        Self {
+            request,
+            completion: CompletionContext::new(state, started, counted),
+        }
+    }
+}
+
 fn padding_requested(request: &Request, state: &ListenerQueryState) -> bool {
     state.edns_padding_block_size != 0
         && request
@@ -465,14 +500,11 @@ impl QueryService {
         );
         message.metadata = metadata;
         self.send_response(
-            request,
             response_handle,
             message,
             extended_error,
             chain,
-            state,
-            started,
-            counted,
+            &ResponseContext::new(request, state, started, counted),
         )
         .await
     }
@@ -548,30 +580,25 @@ impl QueryService {
 
         message.metadata = metadata;
         self.send_response(
-            request,
             response_handle,
             message,
             extended_error,
             &chain,
-            state,
-            started,
-            true,
+            &ResponseContext::new(request, state, started, true),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_response<R: ResponseHandler>(
         &self,
-        request: &Request,
         mut response_handle: R,
         message: hickory_server::proto::op::Message,
         extended_error: Option<ExtendedDnsError>,
         chain: &ChainReply,
-        state: &ListenerQueryState,
-        started: Instant,
-        counted: bool,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let request = ctx.request;
+        let state = ctx.completion.state;
         let metadata = message.metadata;
         let mut edns = response_edns(request, state, self.protocol, extended_error, chain);
         if let Some(edns) = &mut edns {
@@ -616,14 +643,7 @@ impl QueryService {
         );
         match response_handle.send_response(response).await {
             Ok(info) => {
-                self.record_response(
-                    request,
-                    metadata.response_code,
-                    state,
-                    started,
-                    metadata.authentic_data,
-                    counted,
-                );
+                self.record_response(metadata.response_code, metadata.authentic_data, ctx);
                 info
             }
             Err(error) => {
@@ -663,14 +683,11 @@ impl QueryService {
         message.authorities.extend(soa);
         message.metadata.authentic_data = validating && message_is_secure(&message);
         self.send_response(
-            request,
             response_handle,
             message,
             None,
             &chain,
-            state,
-            started,
-            true,
+            &ResponseContext::new(request, state, started, true),
         )
         .await
     }
@@ -742,10 +759,8 @@ impl QueryService {
                     source.ip(),
                     queries.queries().first(),
                     response_code,
-                    state,
-                    started,
+                    &CompletionContext::new(state, started, counted),
                     false,
-                    counted,
                 );
 
                 info
@@ -786,14 +801,11 @@ impl QueryService {
         );
         message.metadata = metadata;
         self.send_response(
-            request,
             response_handle,
             message,
             extended_error,
             chain,
-            state,
-            started,
-            true,
+            &ResponseContext::new(request, state, started, true),
         )
         .await
     }
@@ -945,37 +957,29 @@ impl QueryService {
 
     fn record_response(
         &self,
-        request: &Request,
         response_code: ResponseCode,
-        state: &ListenerQueryState,
-        started: Instant,
         authentic_data: bool,
-        counted: bool,
+        ctx: &ResponseContext<'_>,
     ) {
         self.record_completion(
-            request.src().ip(),
-            request.queries.queries().first(),
+            ctx.request.src().ip(),
+            ctx.request.queries.queries().first(),
             response_code,
-            state,
-            started,
+            &ctx.completion,
             authentic_data,
-            counted,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_completion(
         &self,
         source: std::net::IpAddr,
         query: Option<&hickory_server::proto::op::LowerQuery>,
         response_code: ResponseCode,
-        state: &ListenerQueryState,
-        started: Instant,
+        completion: &CompletionContext<'_>,
         authentic_data: bool,
-        counted: bool,
     ) {
-        let elapsed = started.elapsed();
-        if counted {
+        let elapsed = completion.started.elapsed();
+        if completion.counted {
             self.stats.record(self.protocol);
             if response_code == ResponseCode::ServFail {
                 self.stats.record_servfail();
@@ -983,7 +987,7 @@ impl QueryService {
             self.stats.record_latency(elapsed);
         }
         let elapsed_ms = elapsed.as_millis();
-        if state.query_names {
+        if completion.state.query_names {
             tracing::debug!(
                 listener = %self.listener_name,
                 protocol = self.protocol.as_str(),
