@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Query, Request as HttpRequest, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
@@ -32,9 +32,10 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::general_purpose::GeneralPurpose;
 use base64::engine::{DecodePaddingMode, GeneralPurposeConfig};
+use governor::clock::Clock as _;
 use hickory_server::net::xfer::Protocol as HickoryProtocol;
 use hickory_server::server::Request;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -43,12 +44,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ListenerConfig, Protocol};
 use crate::listeners::ListenerRuntime;
-use crate::net::{apply_dscp, normalize_ip};
+use crate::net::{HANDSHAKE_TIMEOUT, apply_dscp, normalize_ip};
 use crate::query::{AdmissionError, QueryService};
+use crate::rate_limit::RateKey;
 use crate::tls::TlsState;
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
+const HTTP_HEADER_OVERHEAD: usize = 8192;
+const MIN_HTTP_BUF_SIZE: usize = 8192;
+const CSS_CACHE_CONTROL: &str = "public, max-age=300";
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Clone)]
 pub struct DohRuntimeState {
@@ -60,7 +67,25 @@ pub struct DohRuntimeState {
     pub tcp_notsent_lowat: u32,
     pub concurrency: Arc<Semaphore>,
     pub landing_html: Option<String>,
-    pub landing_css: Option<String>,
+    pub landing_css: axum::body::Bytes,
+    pub landing_css_etag: String,
+}
+
+pub(crate) fn landing_css_state(css: Option<String>) -> (axum::body::Bytes, String) {
+    let bytes = axum::body::Bytes::from(
+        css.unwrap_or_else(|| include_str!("../assets/landing.css").to_owned()),
+    );
+    let etag = css_etag(&bytes);
+    (bytes, etag)
+}
+
+fn css_etag(bytes: &[u8]) -> String {
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("\"{:x}-{:x}\"", bytes.len(), hash)
 }
 
 #[derive(Clone)]
@@ -129,6 +154,7 @@ pub async fn start_doh_listener(
 
     let query_state = service.state();
     let service = Arc::new(service);
+    let (landing_css, landing_css_etag) = landing_css_state(landing_css);
     let doh_runtime = Arc::new(ArcSwap::from_pointee(DohRuntimeState {
         hostname: hostname.clone(),
         port: listener.address.port(),
@@ -138,7 +164,8 @@ pub async fn start_doh_listener(
         tcp_notsent_lowat: listener.tcp_notsent_lowat(),
         concurrency: Arc::new(Semaphore::new(max_concurrent_requests)),
         landing_html: landing_html.clone(),
-        landing_css: landing_css.clone(),
+        landing_css,
+        landing_css_etag,
     }));
 
     let socket = tokio::net::TcpListener::bind(listener.address)
@@ -241,14 +268,20 @@ pub async fn start_doh_listener(
                     }
 
                     let tls_state = tls_state_for_task.load();
-                    let tls_state = tls_state.as_ref().clone().expect("tls state");
-                    let service = service_for_task.clone();
-                    let handshake_timeout = service.query_timeout();
-                    let idle_state = service.state();
+                    let tls_state = match tls_state.as_ref().clone() {
+                        Some(tls_state) => tls_state,
+                        None => {
+                            tracing::debug!(listener = %listener_name, src = %src_addr, "dropping DoH connection without TLS state");
+                            drop(tcp_stream);
+                            continue;
+                        }
+                    };
+                    let idle_state = service_for_task.state();
                     let token = task_token.clone();
                     let app = app_for_task.clone();
                     let doh_runtime = doh_runtime_for_task.load();
                     let max_streams = doh_runtime.max_concurrent_requests as u32;
+                    let max_doh_uri = doh_runtime.max_doh_uri;
                     let tcp_notsent_lowat = doh_runtime.tcp_notsent_lowat;
                     drop(doh_runtime);
                     if tcp_notsent_lowat != 0
@@ -267,7 +300,7 @@ pub async fn start_doh_listener(
                     }
                     connections.spawn(async move {
                         let _permit = permit;
-                        let handshake = tokio::time::timeout(handshake_timeout, tls_state.acceptor().accept(tcp_stream));
+                        let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls_state.acceptor().accept(tcp_stream));
                         let tls_stream = match tokio::select! {
                             _ = token.cancelled() => return,
                             result = handshake => result,
@@ -296,6 +329,13 @@ pub async fn start_doh_listener(
                         };
                         let service = hyper_util::service::TowerToHyperService::new(tower_service);
                         let mut builder = AutoBuilder::new(TokioExecutor::new());
+                        let header_limit =
+                            max_doh_uri.saturating_add(HTTP_HEADER_OVERHEAD).max(MIN_HTTP_BUF_SIZE);
+                        builder.http1().timer(TokioTimer::new());
+                        builder.http1().header_read_timeout(idle_state.load().idle_timeout);
+                        builder.http1().max_buf_size(header_limit);
+                        builder.http2().timer(TokioTimer::new());
+                        builder.http2().max_header_list_size(u32::try_from(header_limit).unwrap_or(u32::MAX));
                         builder.http2().max_concurrent_streams(max_streams);
                         let conn = builder.serve_connection(io, service);
                         tokio::pin!(conn);
@@ -379,6 +419,27 @@ async fn doh_guard(
         state.service.stats().record_acl_denied();
         return StatusCode::FORBIDDEN.into_response();
     }
+    let _static_permit = if matches!(
+        request.uri().path(),
+        "/" | "/assets/landing.css" | "/metrics"
+    ) {
+        let query_state = state.service.snapshot();
+        if let Err(until) = query_state.rate_limiter.check_key(&RateKey::from(source)) {
+            state.service.stats().record_rate_limited();
+            return rate_limited_response(
+                until.wait_time_from(query_state.rate_limiter.clock().now()),
+            );
+        }
+        match runtime.concurrency.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                state.service.stats().record_overloaded();
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    } else {
+        None
+    };
     next.run(request).await
 }
 
@@ -405,6 +466,7 @@ async fn dns_query(
     method: Method,
     request: HttpRequest,
 ) -> Response {
+    let started = Instant::now();
     if method != Method::GET && method != Method::POST {
         let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
         response.headers_mut().insert(
@@ -466,7 +528,7 @@ async fn dns_query(
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             }
             let bytes = match tokio::time::timeout(
-                query_state.query_timeout,
+                crate::query::remaining_timeout(started, query_state.query_timeout),
                 axum::body::to_bytes(request.into_body(), max_doh_body),
             )
             .await
@@ -506,7 +568,7 @@ async fn dns_query(
             &request,
             response_handle,
             &query_state,
-            Instant::now(),
+            started,
         )
         .await;
 
@@ -585,16 +647,27 @@ async fn landing(State(state): State<DohState>) -> Response {
     Html(html).into_response()
 }
 
-async fn landing_stylesheet(State(state): State<DohState>) -> Response {
+async fn landing_stylesheet(State(state): State<DohState>, headers: HeaderMap) -> Response {
     let runtime = state.runtime.load();
-    let body = runtime
-        .landing_css
-        .clone()
-        .unwrap_or_else(|| include_str!("../assets/landing.css").to_owned());
+    let etag = HeaderValue::from_str(&runtime.landing_css_etag).expect("static etag value");
+    if headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case(etag.to_str().unwrap_or_default()))
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(ETAG, etag)
+            .header(CACHE_CONTROL, CSS_CACHE_CONTROL)
+            .body(axum::body::Body::empty())
+            .unwrap();
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/css; charset=utf-8")
-        .body(axum::body::Body::from(body))
+        .header(ETAG, etag)
+        .header(CACHE_CONTROL, CSS_CACHE_CONTROL)
+        .body(axum::body::Body::from(runtime.landing_css.clone()))
         .unwrap()
 }
 

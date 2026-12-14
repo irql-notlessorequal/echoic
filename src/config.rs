@@ -43,6 +43,7 @@ const DEFAULT_EDNS_PADDING_BLOCK_SIZE: usize = 128;
 const DEFAULT_MAX_UDP_PAYLOAD: u16 = 1232;
 const DEFAULT_MAX_DOH_BODY: usize = 65_535;
 const DEFAULT_MAX_DOH_URI: usize = 8_192;
+const MAX_DOH_URI_LIMIT: usize = 65_536;
 const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
 const DEFAULT_MAX_INFLIGHT_QUERIES: usize = 2_048;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -515,8 +516,10 @@ impl Config {
         if !(1..=65_535).contains(&self.server_limits.max_doh_body) {
             errors.push("server_limits.max_doh_body must be between 1 and 65535".to_owned());
         }
-        if self.server_limits.max_doh_uri == 0 {
-            errors.push("server_limits.max_doh_uri must be greater than zero".to_owned());
+        if !(1..=MAX_DOH_URI_LIMIT).contains(&self.server_limits.max_doh_uri) {
+            errors.push(format!(
+                "server_limits.max_doh_uri must be between 1 and {MAX_DOH_URI_LIMIT}"
+            ));
         }
         if self.server_limits.max_inflight_queries == 0 {
             errors.push("server_limits.max_inflight_queries must be greater than zero".to_owned());

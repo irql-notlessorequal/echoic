@@ -642,6 +642,8 @@ async fn reload_once(
                     })
                     .map(|runtime| runtime.concurrency.clone())
                     .unwrap_or_else(|| Arc::new(Semaphore::new(max_concurrent_requests)));
+                let (landing_css, landing_css_etag) =
+                    crate::doh::landing_css_state(landing_css.clone());
                 Some(Arc::new(ArcSwap::from_pointee(DohRuntimeState {
                     hostname: new_listener.hostname.clone().unwrap_or_default(),
                     port: new_listener.address.port(),
@@ -651,7 +653,8 @@ async fn reload_once(
                     tcp_notsent_lowat: new_listener.tcp_notsent_lowat(),
                     concurrency,
                     landing_html: landing_html.clone(),
-                    landing_css: landing_css.clone(),
+                    landing_css,
+                    landing_css_etag,
                 })))
             } else {
                 None

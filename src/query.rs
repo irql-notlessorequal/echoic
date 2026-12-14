@@ -206,7 +206,7 @@ fn udp_payload_cap(request: &Request, state: &ListenerQueryState) -> usize {
     usize::from(cap)
 }
 
-fn remaining_timeout(started: Instant, limit: Duration) -> Duration {
+pub(crate) fn remaining_timeout(started: Instant, limit: Duration) -> Duration {
     limit.checked_sub(started.elapsed()).unwrap_or_default()
 }
 
