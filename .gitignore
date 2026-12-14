@@ -22,3 +22,51 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Claude Code
+.claude/
+CLAUDE.local.md
+*.claude-output.md
+
+# OpenCode
+.opencode/
+
+# Cursor
+.cursor/
+.cursorignore
+.cursorindexingignore
+.cursor-chat-history/
+
+# Windsurf / Codeium
+.windsurf/
+.codeium/
+.codeiumignore
+
+# OpenAI Codex CLI
+.codex/
+
+# Gemini CLI & Antigravity / JetBrains Junie
+.gemini/
+.geminiignore
+.junie/
+.aiignore
+.aiexclude
+
+# Aider
+.aider*
+
+# Cline / Roo Code / Kilo Code / Continue
+.cline/
+.roo/
+.kilocode/
+.continue/
+
+# Other Agents (Amp, Qodo, Crush, Serena, SpecStory, OpenClaw, Hermes, Zed)
+.amp/
+.qodo/
+.crush/
+.serena/
+.specstory/
+.openclaw/
+.hermes/
+.zed/ai/
