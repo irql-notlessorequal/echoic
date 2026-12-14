@@ -821,12 +821,18 @@ fn recursor_signature(config: &Config) -> anyhow::Result<String> {
         .as_ref()
         .map(|path| fs::read(path).with_context(|| format!("failed to read {}", path.display())))
         .transpose()?;
-    let trust_bytes = config
-        .dnssec
-        .trust_anchor
-        .as_ref()
-        .map(|path| fs::read(path).with_context(|| format!("failed to read {}", path.display())))
-        .transpose()?;
+    let trust_bytes = if config.dnssec.enabled && config.dnssec.validate {
+        config
+            .dnssec
+            .trust_anchor
+            .as_ref()
+            .map(|path| {
+                fs::read(path).with_context(|| format!("failed to read {}", path.display()))
+            })
+            .transpose()?
+    } else {
+        None
+    };
 
     Ok(format!(
         "{}{:?}{:?}{:?}{:?}{:?}",
@@ -942,6 +948,12 @@ mod tests {
         assert_ne!(initial, recursor_signature(&config).unwrap());
         fs::remove_file(&hints).unwrap();
         assert!(recursor_signature(&config).is_err());
+
+        let disabled = Config::from_toml_str(
+            "[dnssec]\nenabled = false\ntrust_anchor = '/nonexistent/root.key'\n[[listeners]]\nname = 'test'\nprotocol = 'udp'\naddress = '127.0.0.1:0'",
+        )
+        .unwrap();
+        assert!(recursor_signature(&disabled).is_ok());
     }
 
     #[test]
