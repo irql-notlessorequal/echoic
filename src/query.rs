@@ -368,15 +368,6 @@ impl QueryService {
         state: &ListenerQueryState,
     ) -> Result<OwnedSemaphorePermit, AdmissionError> {
         let inflight = self.inflight();
-        self.admit_with(source, state, inflight)
-    }
-
-    pub fn admit_with(
-        &self,
-        source: IpAddr,
-        state: &ListenerQueryState,
-        inflight: Arc<Semaphore>,
-    ) -> Result<OwnedSemaphorePermit, AdmissionError> {
         self.admit_with_retry(source, state, inflight)
             .map_err(|rejection| rejection.reason)
     }
@@ -614,7 +605,9 @@ impl QueryService {
         message.metadata = metadata;
         message.authorities = authorities;
         message.authorities.extend(chain.take_authorities());
-        message.authorities.extend(soa);
+        message
+            .authorities
+            .extend(soa.into_iter().map(|record| *record));
         message.metadata.authentic_data = ctx.validating && message_is_secure(&message);
         self.send_response(response_handle, message, None, &chain, ctx)
             .await
@@ -908,7 +901,7 @@ impl RequestHandler for QueryService {
         let started = Instant::now();
         let state = self.snapshot();
         let inflight = self.inflight();
-        let _permit = match self.admit_with(request.src().ip(), &state, inflight) {
+        let _permit = match self.admit_with_retry(request.src().ip(), &state, inflight) {
             Ok(permit) => permit,
             Err(_) => {
                 return self
@@ -1282,7 +1275,7 @@ impl QueryService {
                     )
                     .await;
                 return self
-                    .send_negative(response_handle, *negative, chain, ctx)
+                    .send_negative(response_handle, negative, chain, ctx)
                     .await;
             }
             Some(NegativeOutcome::Bogus) => {
@@ -1341,35 +1334,40 @@ impl QueryService {
 struct NegativeResponse {
     response_code: ResponseCode,
     authorities: Vec<Record>,
-    soa: Option<Record>,
+    soa: Option<Box<Record>>,
 }
 
 enum NegativeOutcome {
-    Answer(Box<NegativeResponse>),
+    Answer(NegativeResponse),
     Bogus,
 }
 
 fn negative_response(error: &RecursorError) -> Option<NegativeOutcome> {
+    if crate::recursor::is_negative_recursor_error(error) {
+        return match error {
+            RecursorError::Negative(data) => {
+                let response_code = if data.is_nx_domain() {
+                    ResponseCode::NXDomain
+                } else {
+                    ResponseCode::NoError
+                };
+                Some(negative_from_authority_data(
+                    data.authorities.clone(),
+                    data.soa.clone(),
+                    response_code,
+                ))
+            }
+            RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(records))) => {
+                Some(negative_from_authority_data(
+                    records.authorities.clone(),
+                    records.soa.clone(),
+                    records.response_code,
+                ))
+            }
+            _ => None,
+        };
+    }
     match error {
-        RecursorError::Negative(data) => {
-            let response_code = if data.is_nx_domain() {
-                ResponseCode::NXDomain
-            } else {
-                ResponseCode::NoError
-            };
-            Some(negative_from_authority_data(
-                data.authorities.clone(),
-                data.soa.clone(),
-                response_code,
-            ))
-        }
-        RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(records))) => {
-            Some(negative_from_authority_data(
-                records.authorities.clone(),
-                records.soa.clone(),
-                records.response_code,
-            ))
-        }
         RecursorError::Net(NetError::Dns(DnsError::Nsec { proof, .. })) if proof.is_bogus() => {
             Some(NegativeOutcome::Bogus)
         }
@@ -1391,20 +1389,20 @@ fn negative_from_authority_data(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let soa = soa.map(|record| record.into_record_of_rdata());
+    let soa = soa.map(|record| Box::new(record.into_record_of_rdata()));
     if authorities
         .iter()
-        .chain(soa.iter())
+        .chain(soa.iter().map(|record| &**record))
         .any(|record| record.proof.is_bogus())
     {
         return NegativeOutcome::Bogus;
     }
 
-    NegativeOutcome::Answer(Box::new(NegativeResponse {
+    NegativeOutcome::Answer(NegativeResponse {
         response_code,
         authorities,
         soa,
-    }))
+    })
 }
 
 fn order_cname_chain(answers: &mut [Record], query_name: &Name) {

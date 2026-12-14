@@ -242,7 +242,7 @@ impl RecursiveResolver for CachedRecursiveResolver {
     }
 }
 
-fn is_negative_recursor_error(error: &RecursorError) -> bool {
+pub(crate) fn is_negative_recursor_error(error: &RecursorError) -> bool {
     matches!(
         error,
         RecursorError::Negative(_) | RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(_)))
