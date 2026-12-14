@@ -182,6 +182,7 @@ pub struct ListenerQueryState {
     pub chain_enabled: bool,
 }
 
+#[derive(Clone, Copy)]
 struct CompletionContext<'a> {
     state: &'a ListenerQueryState,
     started: Instant,
@@ -198,13 +199,16 @@ impl<'a> CompletionContext<'a> {
     }
 }
 
-struct ResponseContext<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseContext<'a> {
     request: &'a Request,
     completion: CompletionContext<'a>,
+    validating: bool,
+    dnssec_ok: bool,
 }
 
 impl<'a> ResponseContext<'a> {
-    fn new(
+    pub(crate) fn new(
         request: &'a Request,
         state: &'a ListenerQueryState,
         started: Instant,
@@ -213,6 +217,8 @@ impl<'a> ResponseContext<'a> {
         Self {
             request,
             completion: CompletionContext::new(state, started, counted),
+            validating: false,
+            dnssec_ok: false,
         }
     }
 }
@@ -417,79 +423,26 @@ impl QueryService {
         if self.protocol == Protocol::Udp {
             drop_response(request)
         } else {
-            self.send_status_unrecorded(
-                request,
+            self.send_status(
                 response_handle,
                 response_code,
                 None,
                 &ChainReply::Omit,
-                state,
-                started,
+                &ResponseContext::new(request, state, started, false),
             )
             .await
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_status<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         response_code: ResponseCode,
         extended_error: Option<ExtendedDnsError>,
         chain: &ChainReply,
-        state: &ListenerQueryState,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
-        self.send_status_inner(
-            request,
-            response_handle,
-            response_code,
-            extended_error,
-            chain,
-            state,
-            started,
-            true,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_status_unrecorded<R: ResponseHandler>(
-        &self,
-        request: &Request,
-        response_handle: R,
-        response_code: ResponseCode,
-        extended_error: Option<ExtendedDnsError>,
-        chain: &ChainReply,
-        state: &ListenerQueryState,
-        started: Instant,
-    ) -> ResponseInfo {
-        self.send_status_inner(
-            request,
-            response_handle,
-            response_code,
-            extended_error,
-            chain,
-            state,
-            started,
-            false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_status_inner<R: ResponseHandler>(
-        &self,
-        request: &Request,
-        response_handle: R,
-        response_code: ResponseCode,
-        extended_error: Option<ExtendedDnsError>,
-        chain: &ChainReply,
-        state: &ListenerQueryState,
-        started: Instant,
-        counted: bool,
-    ) -> ResponseInfo {
+        let request = ctx.request;
         let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.recursion_available = true;
         metadata.response_code = response_code;
@@ -499,28 +452,20 @@ impl QueryService {
             request.metadata.op_code,
         );
         message.metadata = metadata;
-        self.send_response(
-            response_handle,
-            message,
-            extended_error,
-            chain,
-            &ResponseContext::new(request, state, started, counted),
-        )
-        .await
+        self.send_response(response_handle, message, extended_error, chain, ctx)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_message<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         mut message: hickory_server::proto::op::Message,
         extended_error: Option<ExtendedDnsError>,
         mut chain: ChainReply,
-        state: &ListenerQueryState,
-        validating: bool,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let request = ctx.request;
+        let validating = ctx.validating;
         message.authorities.extend(chain.take_authorities());
 
         if validating {
@@ -537,13 +482,11 @@ impl QueryService {
                 });
                 return self
                     .send_status(
-                        request,
                         response_handle,
                         ResponseCode::ServFail,
                         Some(ExtendedDnsError::DnssecBogus),
                         &chain.error_reply(),
-                        state,
-                        started,
+                        ctx,
                     )
                     .await;
             }
@@ -579,14 +522,8 @@ impl QueryService {
             && message_is_secure(&message);
 
         message.metadata = metadata;
-        self.send_response(
-            response_handle,
-            message,
-            extended_error,
-            &chain,
-            &ResponseContext::new(request, state, started, true),
-        )
-        .await
+        self.send_response(response_handle, message, extended_error, &chain, ctx)
+            .await
     }
 
     async fn send_response<R: ResponseHandler>(
@@ -653,17 +590,14 @@ impl QueryService {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_negative<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         negative: NegativeResponse,
         mut chain: ChainReply,
-        state: &ListenerQueryState,
-        validating: bool,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let request = ctx.request;
         let NegativeResponse {
             response_code,
             authorities,
@@ -681,15 +615,9 @@ impl QueryService {
         message.authorities = authorities;
         message.authorities.extend(chain.take_authorities());
         message.authorities.extend(soa);
-        message.metadata.authentic_data = validating && message_is_secure(&message);
-        self.send_response(
-            response_handle,
-            message,
-            None,
-            &chain,
-            &ResponseContext::new(request, state, started, true),
-        )
-        .await
+        message.metadata.authentic_data = ctx.validating && message_is_secure(&message);
+        self.send_response(response_handle, message, None, &chain, ctx)
+            .await
     }
 
     pub async fn handle_malformed<R: ResponseHandler>(
@@ -712,9 +640,7 @@ impl QueryService {
                         &queries,
                         response_handle,
                         ResponseCode::Refused,
-                        &state,
-                        started,
-                        false,
+                        &CompletionContext::new(&state, started, false),
                     )
                     .await;
             }
@@ -726,14 +652,11 @@ impl QueryService {
             &queries,
             response_handle,
             ResponseCode::FormErr,
-            &state,
-            started,
-            true,
+            &CompletionContext::new(&state, started, true),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_simple<R: ResponseHandler>(
         &self,
         source: std::net::SocketAddr,
@@ -741,9 +664,7 @@ impl QueryService {
         queries: &Queries,
         mut response_handle: R,
         response_code: ResponseCode,
-        state: &ListenerQueryState,
-        started: Instant,
-        counted: bool,
+        completion: &CompletionContext<'_>,
     ) -> ResponseInfo {
         let mut metadata = header.metadata;
         metadata.message_type = MessageType::Response;
@@ -759,7 +680,7 @@ impl QueryService {
                     source.ip(),
                     queries.queries().first(),
                     response_code,
-                    &CompletionContext::new(state, started, counted),
+                    completion,
                     false,
                 );
 
@@ -779,17 +700,15 @@ impl QueryService {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_status_truncated<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         response_code: ResponseCode,
         extended_error: Option<ExtendedDnsError>,
         chain: &ChainReply,
-        state: &ListenerQueryState,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let request = ctx.request;
         let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.recursion_available = true;
         metadata.response_code = response_code;
@@ -800,30 +719,22 @@ impl QueryService {
             request.metadata.op_code,
         );
         message.metadata = metadata;
-        self.send_response(
-            response_handle,
-            message,
-            extended_error,
-            chain,
-            &ResponseContext::new(request, state, started, true),
-        )
-        .await
+        self.send_response(response_handle, message, extended_error, chain, ctx)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_rpz_redirect<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         query: &hickory_server::proto::op::Query,
         target: Name,
         ttl: u32,
         chain: ChainReply,
-        state: &ListenerQueryState,
-        validating: bool,
-        started: Instant,
-        dnssec_ok: bool,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let state = ctx.completion.state;
+        let started = ctx.completion.started;
+        let dnssec_ok = ctx.dnssec_ok;
         let target_query =
             hickory_server::proto::op::Query::query(target.clone(), query.query_type());
         let target_response = match tokio::time::timeout(
@@ -835,15 +746,7 @@ impl QueryService {
             Ok(Ok(response)) => response,
             _ => {
                 return self
-                    .send_status(
-                        request,
-                        response_handle,
-                        ResponseCode::ServFail,
-                        None,
-                        &chain,
-                        state,
-                        started,
-                    )
+                    .send_status(response_handle, ResponseCode::ServFail, None, &chain, ctx)
                     .await;
             }
         };
@@ -859,30 +762,23 @@ impl QueryService {
         answers.extend(target_response.answers.iter().cloned());
 
         self.send_rpz_message(
-            request,
             response_handle,
             query,
             answers,
             target_response.metadata.response_code,
             chain,
-            state,
-            validating,
-            started,
+            ctx,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_rpz_local_data<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         query: &hickory_server::proto::op::Query,
         records: Arc<[Record]>,
         chain: ChainReply,
-        state: &ListenerQueryState,
-        validating: bool,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
         let matching: Vec<Record> = records
             .iter()
@@ -895,46 +791,37 @@ impl QueryService {
         if matching.is_empty() {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::NoError,
                     Some(ExtendedDnsError::Blocked),
                     &chain,
-                    state,
-                    started,
+                    ctx,
                 )
                 .await;
         }
 
         self.send_rpz_message(
-            request,
             response_handle,
             query,
             matching,
             ResponseCode::NoError,
             chain,
-            state,
-            validating,
-            started,
+            ctx,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_rpz_message<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         query: &hickory_server::proto::op::Query,
         answers: Vec<Record>,
         response_code: ResponseCode,
         chain: ChainReply,
-        state: &ListenerQueryState,
-        validating: bool,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
         let mut message =
-            hickory_server::proto::op::Message::response(request.metadata.id, OpCode::Query);
+            hickory_server::proto::op::Message::response(ctx.request.metadata.id, OpCode::Query);
         message.add_query(query.clone());
         message.metadata.recursion_available = true;
         message.metadata.response_code = response_code;
@@ -943,14 +830,11 @@ impl QueryService {
         }
 
         self.send_message(
-            request,
             response_handle,
             message,
             Some(ExtendedDnsError::Blocked),
             chain,
-            state,
-            validating,
-            started,
+            ctx,
         )
         .await
     }
@@ -1039,13 +923,15 @@ impl RequestHandler for QueryService {
             }
         };
 
-        self.handle_admitted_request::<R, T>(request, response_handle, &state, started)
-            .await
+        self.handle_admitted_request(
+            response_handle,
+            &ResponseContext::new(request, &state, started, true),
+        )
+        .await
     }
 }
 
 impl QueryService {
-    #[allow(clippy::too_many_arguments)]
     async fn chain_reply(
         &self,
         chain_request: &ChainRequest,
@@ -1074,25 +960,26 @@ impl QueryService {
         .await
     }
 
-    pub async fn handle_admitted_request<R: ResponseHandler, T: Time>(
+    pub(crate) async fn handle_admitted_request<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
-        state: &ListenerQueryState,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let request = ctx.request;
+        let state = ctx.completion.state;
+        let started = ctx.completion.started;
         let resolver = self.resolver();
         let validating = resolver.is_validating();
+        let mut ctx = *ctx;
+        ctx.validating = validating;
         if request.queries.len() != 1 {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::FormErr,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1100,13 +987,11 @@ impl QueryService {
         if request.metadata.op_code != OpCode::Query {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::NotImp,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1114,13 +999,11 @@ impl QueryService {
         if request.version() != 0 {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::BADVERS,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1128,13 +1011,11 @@ impl QueryService {
         if !request.metadata.recursion_desired {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::Refused,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1143,13 +1024,11 @@ impl QueryService {
         if lower_query.query_class() != DNSClass::IN {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::Refused,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1160,13 +1039,11 @@ impl QueryService {
         ) {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::Refused,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1174,13 +1051,11 @@ impl QueryService {
         if state.refuse_any && lower_query.query_type() == RecordType::ANY {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::Refused,
                     None,
                     &ChainReply::Omit,
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await;
         }
@@ -1189,6 +1064,7 @@ impl QueryService {
             .edns
             .as_ref()
             .is_some_and(|edns| edns.flags().dnssec_ok);
+        ctx.dnssec_ok = dnssec_ok;
         let chain_request = if state.chain_enabled {
             match ChainRequest::parse(
                 request.edns.as_ref(),
@@ -1199,13 +1075,11 @@ impl QueryService {
                 Err(_) => {
                     return self
                         .send_status(
-                            request,
                             response_handle,
                             ResponseCode::FormErr,
                             None,
                             &ChainReply::Omit,
-                            state,
-                            started,
+                            &ctx,
                         )
                         .await;
                 }
@@ -1227,26 +1101,22 @@ impl QueryService {
                 crate::rpz::RpzAction::Nxdomain => {
                     return self
                         .send_status(
-                            request,
                             response_handle,
                             ResponseCode::NXDomain,
                             extended_error,
                             &chain_request.empty_reply(),
-                            state,
-                            started,
+                            &ctx,
                         )
                         .await;
                 }
                 crate::rpz::RpzAction::Nodata => {
                     return self
                         .send_status(
-                            request,
                             response_handle,
                             ResponseCode::NoError,
                             extended_error,
                             &chain_request.empty_reply(),
-                            state,
-                            started,
+                            &ctx,
                         )
                         .await;
                 }
@@ -1254,13 +1124,11 @@ impl QueryService {
                     if self.protocol == Protocol::Doh {
                         return self
                             .send_status(
-                                request,
                                 response_handle,
                                 ResponseCode::NoError,
                                 extended_error,
                                 &chain_request.empty_reply(),
-                                state,
-                                started,
+                                &ctx,
                             )
                             .await;
                     }
@@ -1270,13 +1138,11 @@ impl QueryService {
                     if self.protocol == Protocol::Udp {
                         return self
                             .send_status_truncated(
-                                request,
                                 response_handle,
                                 ResponseCode::NoError,
                                 extended_error,
                                 &chain_request.empty_reply(),
-                                state,
-                                started,
+                                &ctx,
                             )
                             .await;
                     }
@@ -1284,30 +1150,23 @@ impl QueryService {
                 crate::rpz::RpzAction::Redirect(target, ttl) => {
                     return self
                         .send_rpz_redirect(
-                            request,
                             response_handle,
                             &query,
                             target.clone(),
                             ttl,
                             chain_request.empty_reply(),
-                            state,
-                            validating,
-                            started,
-                            dnssec_ok,
+                            &ctx,
                         )
                         .await;
                 }
                 crate::rpz::RpzAction::LocalData(records) => {
                     return self
                         .send_rpz_local_data(
-                            request,
                             response_handle,
                             &query,
                             records,
                             chain_request.empty_reply(),
-                            state,
-                            validating,
-                            started,
+                            &ctx,
                         )
                         .await;
                 }
@@ -1343,28 +1202,22 @@ impl QueryService {
                     .await
                 };
                 self.send_message(
-                    request,
                     response_handle,
                     resolved.message,
                     extended_error,
                     chain,
-                    state,
-                    validating,
-                    started,
+                    &ctx,
                 )
                 .await
             }
             Ok(Err(error)) => {
                 self.handle_recursor_error(
-                    request,
                     response_handle,
                     error,
                     &chain_request,
                     rate_key,
                     chain_deadline(started, state),
-                    state,
-                    validating,
-                    started,
+                    &ctx,
                 )
                 .await
             }
@@ -1385,44 +1238,37 @@ impl QueryService {
                     self.stats.record_cache_hit(1);
                     return self
                         .send_message(
-                            request,
                             response_handle,
                             message,
                             Some(ExtendedDnsError::StaleAnswer),
                             chain_request.empty_reply(),
-                            state,
-                            validating,
-                            started,
+                            &ctx,
                         )
                         .await;
                 }
                 self.send_status(
-                    request,
                     response_handle,
                     ResponseCode::ServFail,
                     None,
                     &chain_request.empty_reply(),
-                    state,
-                    started,
+                    &ctx,
                 )
                 .await
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_recursor_error<R: ResponseHandler>(
         &self,
-        request: &Request,
         response_handle: R,
         error: RecursorError,
         chain_request: &ChainRequest,
         rate_key: RateKey,
         deadline: Instant,
-        state: &ListenerQueryState,
-        validating: bool,
-        started: Instant,
+        ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
+        let request = ctx.request;
+        let state = ctx.completion.state;
         match negative_response(&error) {
             Some(NegativeOutcome::Answer(negative)) => {
                 let chain = self
@@ -1436,15 +1282,7 @@ impl QueryService {
                     )
                     .await;
                 return self
-                    .send_negative(
-                        request,
-                        response_handle,
-                        *negative,
-                        chain,
-                        state,
-                        validating,
-                        started,
-                    )
+                    .send_negative(response_handle, *negative, chain, ctx)
                     .await;
             }
             Some(NegativeOutcome::Bogus) => {
@@ -1457,13 +1295,11 @@ impl QueryService {
                 });
                 return self
                     .send_status(
-                        request,
                         response_handle,
                         ResponseCode::ServFail,
                         Some(ExtendedDnsError::DnssecBogus),
                         &chain_request.empty_reply(),
-                        state,
-                        started,
+                        ctx,
                     )
                     .await;
             }
@@ -1476,13 +1312,11 @@ impl QueryService {
         ) {
             return self
                 .send_status(
-                    request,
                     response_handle,
                     ResponseCode::ServFail,
                     None,
                     &chain_request.empty_reply(),
-                    state,
-                    started,
+                    ctx,
                 )
                 .await;
         }
@@ -1494,13 +1328,11 @@ impl QueryService {
             );
         });
         self.send_status(
-            request,
             response_handle,
             ResponseCode::ServFail,
             None,
             &chain_request.empty_reply(),
-            state,
-            started,
+            ctx,
         )
         .await
     }

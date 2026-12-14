@@ -575,11 +575,9 @@ async fn dns_query(
 
     state
         .service
-        .handle_admitted_request::<_, hickory_net::runtime::TokioTime>(
-            &request,
+        .handle_admitted_request(
             response_handle,
-            &query_state,
-            started,
+            &crate::query::ResponseContext::new(&request, &query_state, started, true),
         )
         .await;
 
