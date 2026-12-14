@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, EffectiveListenerLimits, Protocol};
-use crate::doh::{DohRuntimeState, start_doh_listener};
+use crate::doh::{DohListenerParams, DohRuntimeState, start_doh_listener};
 use crate::dot::start_dot_listener;
 use crate::listeners::{ListenerRuntime, start_listener};
 use crate::persistent_cache::PersistentDnsCache;
@@ -241,13 +241,15 @@ pub async fn run_with_logging(
                 listener,
                 service,
                 tls_state.clone(),
-                max_concurrent_requests,
-                config.server_limits.max_doh_body,
-                config.server_limits.max_doh_uri,
-                listener.hostname.clone().expect("validated hostname"),
-                landing_html,
-                landing_css,
-                ready.clone(),
+                DohListenerParams {
+                    max_concurrent_requests,
+                    max_doh_body: config.server_limits.max_doh_body,
+                    max_doh_uri: config.server_limits.max_doh_uri,
+                    hostname: listener.hostname.clone().expect("validated hostname"),
+                    landing_html,
+                    landing_css,
+                    ready: ready.clone(),
+                },
             )
             .await
             {

@@ -133,19 +133,31 @@ const URL_SAFE_OPTIONAL_PAD: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-#[allow(clippy::too_many_arguments)]
+pub struct DohListenerParams {
+    pub max_concurrent_requests: usize,
+    pub max_doh_body: usize,
+    pub max_doh_uri: usize,
+    pub hostname: String,
+    pub landing_html: Option<String>,
+    pub landing_css: Option<String>,
+    pub ready: Arc<AtomicBool>,
+}
+
 pub async fn start_doh_listener(
     listener: &ListenerConfig,
     service: QueryService,
     tls_state: Arc<TlsState>,
-    max_concurrent_requests: usize,
-    max_doh_body: usize,
-    max_doh_uri: usize,
-    hostname: String,
-    landing_html: Option<String>,
-    landing_css: Option<String>,
-    ready: Arc<AtomicBool>,
+    params: DohListenerParams,
 ) -> anyhow::Result<ListenerRuntime> {
+    let DohListenerParams {
+        max_concurrent_requests,
+        max_doh_body,
+        max_doh_uri,
+        hostname,
+        landing_html,
+        landing_css,
+        ready,
+    } = params;
     let max_connections = listener
         .limits
         .effective(listener.protocol)

@@ -771,13 +771,15 @@ limits = { max_connections = 8, max_concurrent_requests = 8 }
         &listener,
         service,
         tls_state,
-        8,
-        65_535,
-        8_192,
-        "localhost".to_string(),
-        None,
-        None,
-        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        echoic::doh::DohListenerParams {
+            max_concurrent_requests: 8,
+            max_doh_body: 65_535,
+            max_doh_uri: 8_192,
+            hostname: "localhost".to_string(),
+            landing_html: None,
+            landing_css: None,
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        },
     )
     .await
     .expect("start doh")
