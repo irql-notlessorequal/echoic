@@ -30,6 +30,7 @@ use crate::recursor::RecursiveResolver;
 pub const MAX_CHAIN_DEPTH: usize = 16;
 pub const MAX_CHAIN_RECORDS: usize = 256;
 pub const CHAIN_BUILD_TIMEOUT: Duration = Duration::from_secs(5);
+const CHAIN_LOOKUP_PARALLELISM: usize = 4;
 
 type RecordKey = (Name, RecordType, RData);
 
@@ -206,40 +207,40 @@ pub async fn build_chain(
     let mut seen: HashSet<RecordKey> = original_authorities.iter().map(record_key).collect();
     let mut cuts = Vec::new();
 
-    for labels in (closest_labels + 1)..=qname_labels {
-        let suffix = qname.trim_to(labels);
-        let Some(lookup_result) = lookup(
-            resolver,
-            &suffix,
-            RecordType::NS,
-            &rate_limiter,
-            &rate_key,
-            deadline,
-        )
-        .await
-        else {
-            return ChainReply::Empty;
-        };
+    let suffix_targets: Vec<Name> = ((closest_labels + 1)..=qname_labels)
+        .map(|labels| qname.trim_to(labels))
+        .collect();
+    'ns_phase: for chunk in suffix_targets.chunks(CHAIN_LOOKUP_PARALLELISM) {
+        let targets: Vec<(Name, RecordType)> = chunk
+            .iter()
+            .map(|suffix| (suffix.clone(), RecordType::NS))
+            .collect();
+        let results = lookup_many(resolver, &targets, &rate_limiter, &rate_key, deadline).await;
+        for (suffix, lookup_result) in chunk.iter().zip(results) {
+            let Some(lookup_result) = lookup_result else {
+                return ChainReply::Empty;
+            };
 
-        match lookup_result {
-            Lookup::Answer(message) => {
-                let ns = collect_rrset(&message.answers, &suffix, RecordType::NS);
-                if ns.is_empty() {
-                    continue;
+            match lookup_result {
+                Lookup::Answer(message) => {
+                    let ns = collect_rrset(&message.answers, suffix, RecordType::NS);
+                    if ns.is_empty() {
+                        continue;
+                    }
+                    let mut ns_records = ns;
+                    ns_records.extend(collect_rrsigs(&message.answers, suffix, RecordType::NS));
+                    cuts.push(Cut {
+                        name: suffix.clone(),
+                        ns: ns_records,
+                    });
                 }
-                let mut ns_records = ns;
-                ns_records.extend(collect_rrsigs(&message.answers, &suffix, RecordType::NS));
-                cuts.push(Cut {
-                    name: suffix,
-                    ns: ns_records,
-                });
+                Lookup::Negative {
+                    nx_domain: true, ..
+                } => break 'ns_phase,
+                Lookup::Negative {
+                    nx_domain: false, ..
+                } => {}
             }
-            Lookup::Negative {
-                nx_domain: true, ..
-            } => break,
-            Lookup::Negative {
-                nx_domain: false, ..
-            } => {}
         }
     }
 
@@ -247,22 +248,18 @@ pub async fn build_chain(
         return ChainReply::Empty;
     }
 
-    let mut records = Vec::new();
-    for cut in &cuts {
-        let Some(lookup_result) = lookup(
-            resolver,
-            &cut.name,
-            RecordType::DS,
-            &rate_limiter,
-            &rate_key,
-            deadline,
-        )
-        .await
-        else {
+    let ds_targets: Vec<(Name, RecordType)> = cuts
+        .iter()
+        .map(|cut| (cut.name.clone(), RecordType::DS))
+        .collect();
+    let ds_results = lookup_many(resolver, &ds_targets, &rate_limiter, &rate_key, deadline).await;
+    let mut ds_outcomes: Vec<(bool, Vec<Record>)> = Vec::with_capacity(cuts.len());
+    for (cut, lookup_result) in cuts.iter().zip(ds_results) {
+        let Some(lookup_result) = lookup_result else {
             return ChainReply::Empty;
         };
 
-        let (secure, ds_records) = match lookup_result {
+        let outcome = match lookup_result {
             Lookup::Answer(message) => {
                 let ds = collect_rrset(&message.answers, &cut.name, RecordType::DS);
                 if ds.is_empty() {
@@ -299,20 +296,35 @@ pub async fn build_chain(
             } => return ChainReply::Empty,
         };
 
+        ds_outcomes.push(outcome);
+    }
+
+    let dnskey_targets: Vec<(Name, RecordType)> = cuts
+        .iter()
+        .zip(&ds_outcomes)
+        .filter(|(_, (secure, _))| *secure)
+        .map(|(cut, _)| (cut.name.clone(), RecordType::DNSKEY))
+        .collect();
+    let mut dnskey_results = lookup_many(
+        resolver,
+        &dnskey_targets,
+        &rate_limiter,
+        &rate_key,
+        deadline,
+    )
+    .await
+    .into_iter();
+
+    let mut records = Vec::new();
+    for (cut, (secure, ds_records)) in cuts.iter().zip(ds_outcomes) {
         if !add_records(&mut records, &mut seen, ds_records) {
             return ChainReply::Empty;
         }
 
         if secure {
-            let Some(lookup_result) = lookup(
-                resolver,
-                &cut.name,
-                RecordType::DNSKEY,
-                &rate_limiter,
-                &rate_key,
-                deadline,
-            )
-            .await
+            let Some(lookup_result) = dnskey_results
+                .next()
+                .expect("one DNSKEY result per secure cut")
             else {
                 return ChainReply::Empty;
             };
@@ -380,6 +392,30 @@ async fn lookup(
         Ok(Err(error)) => lookup_from_error(error),
         Err(_) => None,
     }
+}
+
+async fn lookup_many(
+    resolver: &dyn RecursiveResolver,
+    targets: &[(Name, RecordType)],
+    rate_limiter: &KeyedRateLimiter,
+    rate_key: &RateKey,
+    deadline: Instant,
+) -> Vec<Option<Lookup>> {
+    let mut results = Vec::with_capacity(targets.len());
+    for chunk in targets.chunks(CHAIN_LOOKUP_PARALLELISM) {
+        let futures = chunk.iter().map(|(name, record_type)| {
+            lookup(
+                resolver,
+                name,
+                *record_type,
+                rate_limiter,
+                rate_key,
+                deadline,
+            )
+        });
+        results.extend(futures_util::future::join_all(futures).await);
+    }
+    results
 }
 
 fn lookup_from_message(message: Message) -> Option<Lookup> {

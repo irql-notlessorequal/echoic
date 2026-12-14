@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,13 +39,19 @@ use tokio::sync::Semaphore;
 
 struct ChainMock {
     validating: bool,
+    delay: Duration,
+    active: AtomicUsize,
+    peak_active: AtomicUsize,
     lookups: Mutex<Vec<(String, RecordType)>>,
 }
 
 impl ChainMock {
-    fn new(validating: bool) -> Self {
+    fn with_delay(validating: bool, delay: Duration) -> Self {
         Self {
             validating,
+            delay,
+            active: AtomicUsize::new(0),
+            peak_active: AtomicUsize::new(0),
             lookups: Mutex::new(Vec::new()),
         }
     }
@@ -65,12 +72,21 @@ impl ChainMock {
 impl RecursiveResolver for ChainMock {
     async fn resolve(&self, query: Query, _dnssec_ok: bool) -> Result<Message, RecursorError> {
         self.record(&query);
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_active.fetch_max(active, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.active.fetch_sub(1, Ordering::SeqCst);
 
         let name = query.name().to_string();
         match (name.as_str(), query.query_type()) {
             ("www.example.com.", RecordType::A) => {
                 let mut response = response(&query);
                 response.add_answer(secure(a_record("www.example.com.", [192, 0, 2, 1])));
+                Ok(response)
+            }
+            ("a.b.c.example.com.", RecordType::A) => {
+                let mut response = response(&query);
+                response.add_answer(secure(a_record("a.b.c.example.com.", [192, 0, 2, 3])));
                 Ok(response)
             }
             ("example.com.", RecordType::NS) => {
@@ -127,6 +143,24 @@ impl RecursiveResolver for ChainMock {
                 response.metadata.response_code = ResponseCode::NXDomain;
                 Ok(response)
             }
+            (owner, RecordType::NS) if owner.ends_with("example.com.") => {
+                let mut response = response(&query);
+                response.add_answer(secure(ns_record(owner)));
+                response.add_answer(secure(rrsig_record(owner, RecordType::NS)));
+                Ok(response)
+            }
+            (owner, RecordType::DS) if owner.ends_with("example.com.") => {
+                let mut response = response(&query);
+                response.add_answer(secure(ds_record(owner)));
+                response.add_answer(secure(rrsig_record(owner, RecordType::DS)));
+                Ok(response)
+            }
+            (owner, RecordType::DNSKEY) if owner.ends_with("example.com.") => {
+                let mut response = response(&query);
+                response.add_answer(secure(dnskey_record(owner)));
+                response.add_answer(secure(rrsig_record(owner, RecordType::DNSKEY)));
+                Ok(response)
+            }
             _ => {
                 let mut response = response(&query);
                 response.metadata.response_code = ResponseCode::NXDomain;
@@ -152,6 +186,10 @@ impl ChainServer {
 
     fn lookups(&self) -> Vec<(String, RecordType)> {
         self.mock.lookups()
+    }
+
+    fn peak_active_lookups(&self) -> usize {
+        self.mock.peak_active.load(Ordering::SeqCst)
     }
 
     async fn stop(self) {
@@ -189,8 +227,16 @@ address = "127.0.0.1:0"
 }
 
 async fn start(config: &Config, validating: bool) -> ChainServer {
+    start_inner(config, validating, Duration::ZERO).await
+}
+
+async fn start_with_delay(config: &Config, validating: bool, delay: Duration) -> ChainServer {
+    start_inner(config, validating, delay).await
+}
+
+async fn start_inner(config: &Config, validating: bool, delay: Duration) -> ChainServer {
     let listener = &config.listeners[0];
-    let mock = Arc::new(ChainMock::new(validating));
+    let mock = Arc::new(ChainMock::with_delay(validating, delay));
     let stats = Arc::new(Stats::default());
     let blocklist = echoic::rpz::RpzPolicy::empty();
     let service = QueryService::new(
@@ -685,5 +731,42 @@ async fn rate_limited_chain_lookup_returns_empty_chain() {
         server.lookups(),
         vec![("www.example.com.".to_owned(), RecordType::A)]
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn chain_subqueries_run_concurrently() {
+    let config = config_for(Protocol::Tcp, "", true);
+    let server = start_with_delay(&config, true, Duration::from_millis(50)).await;
+    let closest = encode_chain_name(&Name::from_ascii("example.com.").expect("closest"));
+    let request = query_with_chain(
+        "a.b.c.example.com.",
+        RecordType::A,
+        Some(closest),
+        true,
+        false,
+    );
+
+    let started = std::time::Instant::now();
+    let response = tcp_query(server.bound_address(), request).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(
+        chain_payload(&response),
+        Some(encode_chain_name(
+            &Name::from_ascii("a.b.c.example.com.").expect("deepest cut")
+        ))
+    );
+    let peak = server.peak_active_lookups();
+    assert!(
+        peak >= 2,
+        "expected concurrent subqueries, peak={peak}, elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "chain took {elapsed:?} with peak={peak}"
+    );
+
     server.stop().await;
 }
