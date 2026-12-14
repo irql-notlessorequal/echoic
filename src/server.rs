@@ -45,11 +45,20 @@ pub type ReloadHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_su
 const LISTENER_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
 const RATE_LIMITER_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+const FINGERPRINT_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FINGERPRINT_BUFFER_CAPACITY: usize = 8192;
 
 #[derive(Debug)]
 enum ReloadTrigger {
     File(Event),
     Signal,
+}
+
+#[derive(Clone)]
+struct ReloadFileCache {
+    blocklist: Arc<RpzPolicy>,
+    fingerprints: HashMap<PathBuf, Option<u64>>,
 }
 
 struct ReloadContext {
@@ -63,6 +72,64 @@ struct ReloadContext {
     runtimes: Arc<Mutex<Vec<ListenerRuntime>>>,
     logging_reload: Option<ReloadHandle>,
     limiters: Arc<ArcSwap<Vec<Arc<KeyedRateLimiter>>>>,
+    file_cache: Arc<Mutex<ReloadFileCache>>,
+    watched_paths: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+fn fingerprint_file(path: &Path) -> Option<u64> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = FINGERPRINT_OFFSET_BASIS;
+    let mut buffer = [0_u8; FINGERPRINT_BUFFER_CAPACITY];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            return Some(hash);
+        }
+        for byte in &buffer[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FINGERPRINT_PRIME);
+        }
+    }
+}
+
+fn fingerprints_for_config(config: &Config) -> HashMap<PathBuf, Option<u64>> {
+    let mut fingerprints = HashMap::new();
+    for path in &config.blocklist.rpz_paths {
+        fingerprints.insert(path.clone(), fingerprint_file(path));
+    }
+    for tls in &config.tls {
+        fingerprints.insert(tls.cert.clone(), fingerprint_file(&tls.cert));
+        fingerprints.insert(tls.key.clone(), fingerprint_file(&tls.key));
+    }
+    fingerprints
+}
+
+fn fingerprints_match(
+    stored: &HashMap<PathBuf, Option<u64>>,
+    current: &HashMap<PathBuf, Option<u64>>,
+) -> bool {
+    current
+        .iter()
+        .all(|(path, fingerprint)| stored.get(path) == Some(fingerprint))
+}
+
+fn blocklist_config_equal(
+    left: &crate::config::BlocklistConfig,
+    right: &crate::config::BlocklistConfig,
+) -> bool {
+    left.rpz_paths == right.rpz_paths && left.rpz_origin == right.rpz_origin
+}
+
+fn tls_configs_equal(
+    left: &[crate::config::TlsConfig],
+    right: &[crate::config::TlsConfig],
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.name == right.name && left.cert == right.cert && left.key == right.key
+        })
 }
 
 struct ListenerUpdate {
@@ -350,6 +417,11 @@ pub async fn run_with_logging(
         runtimes: runtimes.clone(),
         logging_reload: logging_reload.clone(),
         limiters: limiters.clone(),
+        file_cache: Arc::new(Mutex::new(ReloadFileCache {
+            blocklist: blocklist.clone(),
+            fingerprints: fingerprints_for_config(&config),
+        })),
+        watched_paths: Arc::new(Mutex::new(watched_paths.clone())),
     });
 
     let reload_task = tokio::spawn(reload_loop(
@@ -500,7 +572,9 @@ async fn reload_loop(
                 if watcher.is_some() {
                     match reload_once(&ctx, tx.clone()).await {
                         Ok((new_watcher, new_watched)) => {
-                            watcher = Some(new_watcher);
+                            if new_watcher.is_some() {
+                                watcher = new_watcher;
+                            }
                             watched = new_watched;
                         }
                         Err(error) => {
@@ -516,7 +590,7 @@ async fn reload_loop(
 async fn reload_once(
     ctx: &ReloadContext,
     tx: mpsc::UnboundedSender<ReloadTrigger>,
-) -> anyhow::Result<(RecommendedWatcher, HashSet<PathBuf>)> {
+) -> anyhow::Result<(Option<RecommendedWatcher>, HashSet<PathBuf>)> {
     let config_path = ctx
         .config_path
         .as_ref()
@@ -557,10 +631,22 @@ async fn reload_once(
         None
     };
 
-    let new_blocklist = RpzPolicy::load(
-        &new_config.blocklist.rpz_paths,
-        new_config.blocklist.rpz_origin.as_deref(),
-    )?;
+    let current_fingerprints = fingerprints_for_config(&new_config);
+    let file_cache_snapshot = ctx.file_cache.lock().unwrap().clone();
+    let reuse_blocklist = blocklist_config_equal(&new_config.blocklist, &current_config.blocklist)
+        && fingerprints_match(&file_cache_snapshot.fingerprints, &current_fingerprints);
+    let reuse_tls = tls_configs_equal(&new_config.tls, &current_config.tls)
+        && new_config.security == current_config.security
+        && fingerprints_match(&file_cache_snapshot.fingerprints, &current_fingerprints);
+
+    let new_blocklist = if reuse_blocklist {
+        file_cache_snapshot.blocklist.clone()
+    } else {
+        RpzPolicy::load(
+            &new_config.blocklist.rpz_paths,
+            new_config.blocklist.rpz_origin.as_deref(),
+        )?
+    };
 
     let has_doh = new_config
         .listeners
@@ -582,7 +668,12 @@ async fn reload_once(
     };
 
     let new_paths = watched_paths(&new_config, config_path);
-    let (new_watcher, new_watched) = build_watcher(&new_paths, tx)?;
+    let (new_watcher, new_watched) = if *ctx.watched_paths.lock().unwrap() == new_paths {
+        (None, new_paths.clone())
+    } else {
+        let (watcher, watched) = build_watcher(&new_paths, tx)?;
+        (Some(watcher), watched)
+    };
 
     let (updates, mut listener_changes) = {
         let old_runtimes = ctx.runtimes.lock().unwrap();
@@ -636,8 +727,11 @@ async fn reload_once(
             };
 
             let tls_state = if let Some(tls_name) = &new_listener.tls {
-                let key = (tls_name.clone(), new_listener.protocol);
-                if let Some(state) = tls_states.get(&key) {
+                if reuse_tls {
+                    old_runtime.tls_state.load().as_ref().clone()
+                } else if let Some(state) =
+                    tls_states.get(&(tls_name.clone(), new_listener.protocol))
+                {
                     Some(state.clone())
                 } else {
                     let tls_config = new_config
@@ -656,13 +750,12 @@ async fn reload_once(
                             format!("listener {:?}: failed to load TLS", new_listener.name)
                         })?,
                     );
-                    tls_states.insert(key, state.clone());
+                    tls_states.insert((tls_name.clone(), new_listener.protocol), state.clone());
                     Some(state)
                 }
             } else {
                 None
             };
-
             let max_connections_limit = if matches!(
                 new_listener.protocol,
                 Protocol::Tcp | Protocol::Dot | Protocol::Doh
@@ -810,6 +903,12 @@ async fn reload_once(
     if listener_changes {
         tracing::warn!("listener changes require a restart");
     }
+    {
+        let mut file_cache = ctx.file_cache.lock().unwrap();
+        file_cache.blocklist = new_blocklist.clone();
+        file_cache.fingerprints = current_fingerprints.clone();
+    }
+    *ctx.watched_paths.lock().unwrap() = new_watched.clone();
     tracing::info!("configuration reloaded");
     Ok((new_watcher, new_watched))
 }
@@ -1019,8 +1118,24 @@ mod tests {
             runtimes: Arc::new(Mutex::new(Vec::new())),
             logging_reload: None,
             limiters: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            file_cache: Arc::new(Mutex::new(ReloadFileCache {
+                blocklist: RpzPolicy::empty(),
+                fingerprints: HashMap::new(),
+            })),
+            watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
         let (tx, _rx) = mpsc::unbounded_channel();
+        {
+            let loaded_path = ctx.config_path.clone().unwrap();
+            let loaded = Config::load(&loaded_path).unwrap();
+            ctx.file_cache.lock().unwrap().blocklist = RpzPolicy::load(
+                &loaded.blocklist.rpz_paths,
+                loaded.blocklist.rpz_origin.as_deref(),
+            )
+            .unwrap();
+            ctx.file_cache.lock().unwrap().fingerprints = fingerprints_for_config(&loaded);
+            *ctx.watched_paths.lock().unwrap() = watched_paths(&loaded, &loaded_path);
+        }
         let mut samples = Vec::new();
         for _ in 0..3 {
             let started = Instant::now();
@@ -1093,6 +1208,11 @@ mod tests {
             runtimes: Arc::new(Mutex::new(Vec::new())),
             logging_reload: None,
             limiters: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            file_cache: Arc::new(Mutex::new(ReloadFileCache {
+                blocklist: RpzPolicy::empty(),
+                fingerprints: HashMap::new(),
+            })),
+            watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
         let (tx, _rx) = mpsc::unbounded_channel();
         fs::write(&hints, "invalid hints").unwrap();
@@ -1182,6 +1302,11 @@ address = "127.0.0.1:0"
             runtimes: runtimes.clone(),
             logging_reload: None,
             limiters: limiters.clone(),
+            file_cache: Arc::new(Mutex::new(ReloadFileCache {
+                blocklist: RpzPolicy::empty(),
+                fingerprints: HashMap::new(),
+            })),
+            watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let updated = initial.replace("validate = false", "validate = true");
@@ -1283,6 +1408,11 @@ address = "127.0.0.1:0"
             runtimes: runtimes.clone(),
             logging_reload: None,
             limiters: limiters.clone(),
+            file_cache: Arc::new(Mutex::new(ReloadFileCache {
+                blocklist: RpzPolicy::empty(),
+                fingerprints: HashMap::new(),
+            })),
+            watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let updated = format!(
@@ -1386,6 +1516,11 @@ address = "127.0.0.1:0"
             runtimes,
             logging_reload: None,
             limiters,
+            file_cache: Arc::new(Mutex::new(ReloadFileCache {
+                blocklist: RpzPolicy::empty(),
+                fingerprints: HashMap::new(),
+            })),
+            watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
         assert!(cache_handle.load().is_some());
 
