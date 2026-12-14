@@ -1320,10 +1320,7 @@ edns_padding_block_size = 128
     fn rejects_zero_nsec3_limits_and_oversized_durations() {
         let zero_soft = format!("[dnssec]\nnsec3_soft_iteration_limit = 0\n{MINIMAL_CONFIG}");
         let error = Config::from_toml_str(&zero_soft).expect_err("zero soft limit");
-        assert_eq!(
-            error.to_string().contains("nsec3_soft_iteration_limit"),
-            true
-        );
+        assert!(error.to_string().contains("nsec3_soft_iteration_limit"));
 
         let long_timeout = format!("[server_limits]\nquery_timeout = '90000s'\n{MINIMAL_CONFIG}");
         let error = Config::from_toml_str(&long_timeout).expect_err("oversized timeout");
