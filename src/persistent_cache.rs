@@ -13,14 +13,14 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
+use std::collections::HashMap;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hickory_server::proto::op::Message;
@@ -273,6 +273,14 @@ impl PersistentDnsCache {
             .insert_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let path_lock = self
+            .config
+            .persistent
+            .then(|| self.config.path.as_ref().map(|path| path_io_lock(path)))
+            .flatten();
+        let _path_guard = path_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|error| error.into_inner()));
         self.memory.invalidate_all();
         let result = if self.config.persistent
             && let Some(path) = &self.config.path
@@ -310,6 +318,8 @@ impl PersistentDnsCache {
         let Some(path) = &self.config.path else {
             return Ok(());
         };
+        let path_lock = path_io_lock(path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|error| error.into_inner());
 
         let temp_path = unique_sibling(path, "tmp");
         let result = (|| {
@@ -512,6 +522,16 @@ fn zero_ttl_message(mut message: Message) -> Message {
     message
 }
 
+fn path_io_lock(path: &Path) -> Arc<Mutex<()>> {
+    static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(|error| error.into_inner());
+    locks
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
@@ -589,6 +609,50 @@ mod tests {
         cache.insert(key.clone(), answer, now);
         assert!(cache.get(&key, now).is_none());
         assert!(cache.get(&key, now + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn concurrent_flush_and_clear_on_one_path_settle_after_final_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.bin");
+        let cfg = config(true, false, Some(path.clone()));
+        let first = PersistentDnsCache::new(&cfg);
+        let second = PersistentDnsCache::new(&cfg);
+
+        let name = Name::from_ascii("example.com.").unwrap();
+        let key = CacheKey {
+            name: name.clone(),
+            qtype: RecordType::A,
+            qclass: DNSClass::IN,
+            dnssec_ok: false,
+        };
+        let mut answer = message();
+        answer.add_answer(hickory_server::proto::rr::Record::from_rdata(
+            name,
+            60,
+            hickory_server::proto::rr::RData::A(hickory_server::proto::rr::rdata::A::new(
+                192, 0, 2, 1,
+            )),
+        ));
+        let now = SystemTime::now();
+        first.insert(key.clone(), answer, now);
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..25 {
+                    first.flush().unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..25 {
+                    second.clear().unwrap();
+                }
+            });
+        });
+
+        second.clear().unwrap();
+        let reloaded = PersistentDnsCache::new(&cfg);
+        assert!(reloaded.get(&key, now).is_none());
     }
 
     #[test]
