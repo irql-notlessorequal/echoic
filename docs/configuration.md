@@ -87,8 +87,8 @@ IPv4-mapped IPv6 addresses normalize to IPv4 before matching. IPv6 rate-limit ke
 | `enabled` | `true` | False selects a non-validating debugging mode, logs a warning, and ignores `trust_anchor`. |
 | `validate` | `true` | False keeps DNSSEC processing without signature validation. Bogus proofs are not converted to SERVFAIL and AD is never set. |
 | `trust_anchor` | Hickory built-in root anchor | Path to a trust anchor file in the format Hickory loads. |
-| `nsec3_soft_iteration_limit` | Hickory default (100) | Iterations past this limit downgrade a proof. |
-| `nsec3_hard_iteration_limit` | Hickory default (500) | Iterations past this limit mark a proof bogus. Must not be below the soft limit when both are set. |
+| `nsec3_soft_iteration_limit` | Hickory default (100) | Iterations past this limit downgrade a proof. Must be greater than zero when set. |
+| `nsec3_hard_iteration_limit` | Hickory default (500) | Iterations past this limit mark a proof bogus. Must be greater than zero when set and not below the soft limit when both are set. |
 | `validation_cache_size` | Hickory default (1048576) | Validation cache entries. |
 
 Validation is fail closed by default. Bogus answers and authority records return SERVFAIL with Extended DNS Error 6 when the client sent EDNS. Bogus additional records are dropped. CD-set queries are still validated. The trust anchor file is only read when validation is enabled.
@@ -104,10 +104,10 @@ Hickory provides memory caches for responses, NS data, and validation. The `cach
 | `persistent` | `false` | Opt-in on-disk persistence. When true, `path` is required. |
 | `path` | none | Cache file path. |
 | `max_entries` | 100000 | Maximum entries. Must be greater than zero. |
-| `flush_interval` | `"60s"` | Background flush interval when persistent. Must be greater than zero. |
-| `max_ttl` | `"3600s"` | Maximum entry lifetime copied from response TTLs. Must be greater than zero. |
+| `flush_interval` | `"60s"` | Background flush interval when persistent. Must be greater than zero and at most 86400s. |
+| `max_ttl` | `"3600s"` | Maximum entry lifetime copied from response TTLs. Must be greater than zero and at most 86400s. |
 | `serve_stale` | `false` | Serve expired entries past their validity window while revalidation fails. Stale answers carry zero TTLs, no AD bit, and a Stale Answer error. |
-| `stale_ttl` | `"86400s"` | How long past validity an entry may be served stale. Must be greater than zero. |
+| `stale_ttl` | `"86400s"` | How long past validity an entry may be served stale. Must be greater than zero and at most 86400s. |
 
 Persistent entries are only written for successful responses. Bogus answers are never cached. Entry validity uses the minimum TTL across answer and authority records, capped by `max_ttl`; additional-section records do not shorten validity. Changing cache settings rebuilds the recursor and clears both cache layers.
 
@@ -130,7 +130,7 @@ Rules:
 
 `landing_page.html` and `landing_page.css` are optional file paths resolved against the config directory. Omitted fields use the embedded defaults. Files must be non-empty UTF-8 and at most 1 MiB. Custom HTML may use `{{name}}` or `{{ name }}` placeholders for `hostname`, `udp`, `tcp`, `dot`, `doh`, `total`, `blocked`, `cache_hits`, `cache_misses`, `cache_hit_rate`, `acl_denied`, `rate_limited`, `overloaded`, and `servfail`. Unknown placeholders pass through literally.
 
-The landing page and `/metrics` are dynamic routes and share the DoH listener admission controls: host validation, ACL, per-IP rate limiting, and the concurrency semaphore.
+The landing page and `/metrics` are dynamic routes and share the DoH listener admission controls: host validation, ACL, per-IP rate limiting, and the concurrency semaphore. The stylesheet is served with an ETag and `Cache-Control: public, max-age=300`; matching `If-None-Match` requests receive `304`.
 
 ## Server limits
 
@@ -139,10 +139,10 @@ The landing page and `/metrics` are dynamic routes and share the DoH listener ad
 | `max_udp_payload` | 1232 | 512 to 4096 | Client UDP response cap. |
 | `max_doh_body` | 65535 | 1 to 65535 | Maximum POST body bytes. |
 | `max_doh_uri` | 8192 | 1 to 65536 | Maximum raw request URI length in bytes, enforced before decoding. |
-| `max_inflight_queries` | 2048 | greater than 0 | Global admitted query cap across listeners. |
-| `query_timeout` | `"10s"` | greater than 0 | Hard per-query deadline covering body read and resolution. |
-| `idle_timeout` | `"10s"` | greater than 0 | Stream and HTTP connection idle timeout. |
-| `shutdown_grace` | `"10s"` | greater than 0 | Drain period on SIGTERM and SIGINT. |
+| `max_inflight_queries` | 2048 | 1 to the tokio semaphore maximum | Global admitted query cap across listeners. |
+| `query_timeout` | `"10s"` | greater than 0, at most `"86400s"` | Hard per-query deadline covering body read and resolution. |
+| `idle_timeout` | `"10s"` | greater than 0, at most `"86400s"` | Stream and HTTP connection idle timeout. |
+| `shutdown_grace` | `"10s"` | greater than 0, at most `"86400s"` | Drain period on SIGTERM and SIGINT. |
 
 A single request deadline covers DoH body collection and resolution. TLS handshake timeouts are fixed separately at 10 seconds and do not consume the query budget.
 
@@ -155,7 +155,7 @@ Reloads are transactional: the new configuration and replacement components are 
 | Setting | Behavior |
 |---|---|
 | `logging` | Hot. Updates the tracing filter. |
-| `policy`, `edns`, `chain` | Hot. Read from the current snapshot per query. Dynamic route admission also applies. |
+| `policy`, `edns`, `chain` | Hot. Read from the current snapshot per query. |
 | Listener ACLs and rate limits | Hot. Changing a limit resets that listener's rate-limit buckets. |
 | Listener connection and concurrency caps | Hot. Existing semaphores are adjusted by the delta. On a decrease, held permits finish naturally, so totals converge to the new limit as they drain. |
 | `max_inflight_queries` | Hot. The global semaphore is adjusted by the delta in the same way. |
