@@ -570,6 +570,26 @@ async fn rate_limit_refuses_after_burst_without_counting_served() {
 }
 
 #[tokio::test]
+async fn query_timeout_returns_servfail_for_slow_upstream() {
+    let mut config = config_for(Protocol::Udp, "");
+    config.server_limits.query_timeout = Duration::from_millis(50);
+    let server = start_config(&config, false, 16).await;
+
+    let response = udp_query(
+        server.runtime.bound_address,
+        query("slow.example.", RecordType::A),
+    )
+    .await;
+
+    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    let snapshot = server.stats.snapshot();
+    assert_eq!(snapshot.servfail, 1);
+    assert_eq!(snapshot.udp, 1);
+
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn overload_drops_udp_queries_and_counts_them() {
     let config = config_for(Protocol::Udp, "");
     let server = start_config(&config, false, 0).await;

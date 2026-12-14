@@ -197,6 +197,15 @@ fn padding_len(state: &ListenerQueryState, base_len: usize) -> usize {
     (block_size - ((base_len + PADDING_OPTION_HEADER_LEN) % block_size)) % block_size
 }
 
+fn padding_fits_transport(
+    protocol: Protocol,
+    base_len: usize,
+    pad_len: usize,
+    udp_cap: usize,
+) -> bool {
+    protocol != Protocol::Udp || base_len + PADDING_OPTION_HEADER_LEN + pad_len <= udp_cap
+}
+
 fn udp_payload_cap(request: &Request, state: &ListenerQueryState) -> usize {
     let cap = request
         .edns
@@ -621,9 +630,12 @@ impl QueryService {
                 match measurement.destructive_emit(&mut encoder) {
                     Ok(_) => {
                         let pad_len = padding_len(state, bytes.len());
-                        let fits_udp_cap = self.protocol != Protocol::Udp
-                            || bytes.len() + PADDING_OPTION_HEADER_LEN + pad_len
-                                <= udp_payload_cap(request, state);
+                        let fits_udp_cap = padding_fits_transport(
+                            self.protocol,
+                            bytes.len(),
+                            pad_len,
+                            udp_payload_cap(request, state),
+                        );
                         if fits_udp_cap {
                             edns.options_mut().insert(EdnsOption::Unknown(
                                 EdnsCode::Padding.into(),
@@ -1728,6 +1740,14 @@ mod tests {
         RData,
         rdata::{A, CNAME},
     };
+
+    #[test]
+    fn padding_fit_respects_the_udp_cap_only_on_udp() {
+        assert!(padding_fits_transport(Protocol::Udp, 500, 8, 512));
+        assert!(!padding_fits_transport(Protocol::Udp, 501, 8, 512));
+        assert!(padding_fits_transport(Protocol::Tcp, 501, 8, 512));
+        assert!(padding_fits_transport(Protocol::Doh, 501, 8, 512));
+    }
 
     #[test]
     fn warning_throttle_bursts_then_summarizes() {
