@@ -131,6 +131,14 @@ fn report(scenario: &str, protocol: Protocol, durations: Vec<Duration>, errors: 
 }
 
 async fn start_server(protocol: Protocol, resolver: Arc<dyn RecursiveResolver>) -> ListenerRuntime {
+    start_server_with_extra(protocol, resolver, "").await
+}
+
+async fn start_server_with_extra(
+    protocol: Protocol,
+    resolver: Arc<dyn RecursiveResolver>,
+    listener_extra: &str,
+) -> ListenerRuntime {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let extra = match protocol {
         Protocol::Udp => "limits = { qps = 100000, burst = 100000 }",
@@ -153,6 +161,7 @@ name = "load"
 protocol = "{}"
 address = "127.0.0.1:0"
 {extra}
+{listener_extra}
 "#,
         protocol.as_str()
     ))
@@ -461,6 +470,49 @@ async fn transport_load_smoke() {
 
     let runtime = start_server(Protocol::Udp, cached_mock().await).await;
     run_udp(runtime.bound_address, "cached").await;
+    stop(runtime).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn dot_connection_churn() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let runtime = start_server_with_extra(Protocol::Dot, direct_mock(), "dscp = 45").await;
+    let address = runtime.bound_address;
+    let connector = dot_connector();
+
+    let warmup_end = Instant::now() + WARMUP;
+    let deadline = warmup_end + MEASURE;
+    let mut tasks = Vec::new();
+    for _ in 0..CLIENT_TASKS {
+        let connector = connector.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut count = 0_usize;
+            while Instant::now() < warmup_end {
+                let tcp = TcpStream::connect(address).await.expect("tcp");
+                let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+                let _ = connector.connect(name, tcp).await;
+            }
+            while Instant::now() < deadline {
+                let tcp = TcpStream::connect(address).await.expect("tcp");
+                let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+                if connector.connect(name, tcp).await.is_ok() {
+                    count += 1;
+                }
+            }
+            count
+        }));
+    }
+    let total: usize = futures_util::future::join_all(tasks)
+        .await
+        .into_iter()
+        .map(|result| result.expect("churn task"))
+        .sum();
+    eprintln!(
+        "CHURN protocol=dot connections={total} per_sec={:.0}",
+        total as f64 / MEASURE.as_secs_f64()
+    );
+
     stop(runtime).await;
 }
 
