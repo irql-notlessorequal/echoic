@@ -17,27 +17,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::Protocol;
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CacheLineAtomic(AtomicU64);
+
+impl std::ops::Deref for CacheLineAtomic {
+    type Target = AtomicU64;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Stats {
-    udp: AtomicU64,
-    tcp: AtomicU64,
-    dot: AtomicU64,
-    doh: AtomicU64,
-    acl_denied: AtomicU64,
-    rate_limited: AtomicU64,
-    overloaded: AtomicU64,
-    servfail: AtomicU64,
-    blocked: AtomicU64,
-    cache_hits: AtomicU64,
-    cache_misses: AtomicU64,
-    latency_count: AtomicU64,
-    latency_nanos: AtomicU64,
-    upstream_failures: AtomicU64,
-    upstream_sent: AtomicU64,
-    upstream_rejected: AtomicU64,
-    upstream_pending: AtomicU64,
-    upstream_waits: AtomicU64,
-    upstream_wait_nanos: AtomicU64,
+    udp: CacheLineAtomic,
+    tcp: CacheLineAtomic,
+    dot: CacheLineAtomic,
+    doh: CacheLineAtomic,
+    acl_denied: CacheLineAtomic,
+    rate_limited: CacheLineAtomic,
+    overloaded: CacheLineAtomic,
+    servfail: CacheLineAtomic,
+    blocked: CacheLineAtomic,
+    cache_hits: CacheLineAtomic,
+    cache_misses: CacheLineAtomic,
+    latency_count: CacheLineAtomic,
+    latency_nanos: CacheLineAtomic,
+    upstream_failures: CacheLineAtomic,
+    upstream_sent: CacheLineAtomic,
+    upstream_rejected: CacheLineAtomic,
+    upstream_pending: CacheLineAtomic,
+    upstream_waits: CacheLineAtomic,
+    upstream_wait_nanos: CacheLineAtomic,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -206,6 +218,33 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_concurrent_recording() {
+        use std::sync::Arc;
+
+        let stats = Arc::new(Stats::default());
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let stats = stats.clone();
+                scope.spawn(move || {
+                    for _ in 0..200_000 {
+                        stats.record(Protocol::Udp);
+                        stats.record_latency(std::time::Duration::from_micros(1));
+                        stats.record_cache_hit(1);
+                        stats.record_upstream_sent();
+                    }
+                });
+            }
+        });
+        eprintln!(
+            "stats_concurrent_elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        std::hint::black_box(stats.snapshot().udp);
+    }
 
     #[test]
     fn records_per_protocol_and_total() {
