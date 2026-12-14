@@ -55,6 +55,7 @@ tls = "public"
 hostname = "dns.example.com"
 limits = { qps = 50, burst = 100, max_connections = 512, max_concurrent_requests = 128 }
 tcp_notsent_lowat = 16384
+# dscp = 45
 
 [recursor]
 ## Omit root_hints to use the embedded root hints file.
@@ -78,9 +79,9 @@ enabled = true
 validate = true
 ## Omit trust_anchor to use Hickory's built-in root trust anchor.
 # trust_anchor = "/etc/echoic/root.key"
-nsec3_soft_iteration_limit = 150
+nsec3_soft_iteration_limit = 100
 nsec3_hard_iteration_limit = 500
-validation_cache_size = 65536
+validation_cache_size = 1048576
 
 [cache]
 persistent = false

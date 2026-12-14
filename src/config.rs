@@ -1266,6 +1266,16 @@ edns_padding_block_size = 128
     }
 
     #[test]
+    fn accepts_container_example_configuration() {
+        let config = Config::from_toml_str(include_str!("../deploy/echoic.container.toml.example"))
+            .expect("container example configuration should be valid");
+
+        assert_eq!(config.listeners.len(), 4);
+        assert_eq!(config.tls.len(), 1);
+        assert!(!config.cache.persistent);
+    }
+
+    #[test]
     fn security_defaults_to_current_behavior() {
         let config = Config::from_toml_str(MINIMAL_CONFIG).expect("minimal config");
         assert_eq!(config.security.min_tls_version, TlsVersion::Tls12);
