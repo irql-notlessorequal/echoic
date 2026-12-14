@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +28,7 @@ use hickory_server::proto::rr::Name;
 use hickory_server::proto::rr::{DNSClass, RecordType};
 use moka::Expiry;
 use moka::sync::Cache;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -39,6 +40,7 @@ const FORMAT_VERSION: u32 = 2;
 const PAYLOAD_LENGTH_OFFSET: u64 = (MAGIC.len() + size_of::<u32>()) as u64;
 const HEADER_LENGTH: usize = MAGIC.len() + size_of::<u32>() + size_of::<u64>();
 const FLUSH_BUFFER_CAPACITY: usize = 128 * 1024;
+const POLICY_MISMATCH_ERROR: &str = "persistent cache policy mismatch";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey {
@@ -66,12 +68,6 @@ struct PersistedEntry {
     valid_nanos: u32,
     stale_unix: u64,
     stale_nanos: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PersistedCache {
-    policy: String,
-    entries: Vec<PersistedEntry>,
 }
 
 struct CacheExpiry;
@@ -369,24 +365,30 @@ impl PersistentDnsCache {
             return;
         };
 
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
             Err(_) => return,
         };
+        let metadata = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => return,
+        };
+        let file_len = metadata.len();
 
-        if bytes.len() < HEADER_LENGTH {
+        let mut header = [0_u8; HEADER_LENGTH];
+        if file.read_exact(&mut header).is_err() {
             warn!("persistent cache file is too short");
             quarantine_corrupt(path);
             return;
         }
-        if &bytes[..MAGIC.len()] != MAGIC {
+        if &header[..MAGIC.len()] != MAGIC {
             warn!("persistent cache file has an invalid magic header");
             quarantine_corrupt(path);
             return;
         }
 
         let version = u32::from_le_bytes(
-            bytes[MAGIC.len()..PAYLOAD_LENGTH_OFFSET as usize]
+            header[MAGIC.len()..PAYLOAD_LENGTH_OFFSET as usize]
                 .try_into()
                 .unwrap(),
         );
@@ -397,56 +399,150 @@ impl PersistentDnsCache {
         }
 
         let payload_len = u64::from_le_bytes(
-            bytes[PAYLOAD_LENGTH_OFFSET as usize..HEADER_LENGTH]
+            header[PAYLOAD_LENGTH_OFFSET as usize..HEADER_LENGTH]
                 .try_into()
                 .unwrap(),
         );
-        let Ok(payload_len) = usize::try_from(payload_len) else {
-            warn!("persistent cache payload is too large");
-            quarantine_corrupt(path);
-            return;
-        };
-        if HEADER_LENGTH.checked_add(payload_len) != Some(bytes.len()) {
+        if HEADER_LENGTH as u64 + payload_len != file_len {
             warn!("persistent cache file length does not match its header");
             quarantine_corrupt(path);
             return;
         }
 
-        let payload = &bytes[HEADER_LENGTH..];
-        let persisted: PersistedCache = match serde_json::from_slice(payload) {
-            Ok(cache) => cache,
+        let buffered = io::BufReader::with_capacity(FLUSH_BUFFER_CAPACITY, file.take(payload_len));
+        let mut deserializer = serde_json::Deserializer::from_reader(buffered);
+        let result = CacheLoaderSeed(self)
+            .deserialize(&mut deserializer)
+            .and_then(|_| deserializer.end());
+        match result {
+            Ok(_) => {}
+            Err(error) if error.to_string() == POLICY_MISMATCH_ERROR => {
+                self.memory.invalidate_all();
+                tracing::info!("persistent cache policy changed; discarding saved entries");
+            }
             Err(error) => {
+                self.memory.invalidate_all();
                 warn!(error = %error, "failed to deserialize persistent cache");
                 quarantine_corrupt(path);
-                return;
             }
-        };
+        }
+    }
 
-        if persisted.policy != self.policy {
-            tracing::info!("persistent cache policy changed; discarding saved entries");
+    fn insert_loaded_entry(&self, entry: PersistedEntry, now: SystemTime) {
+        if now > entry.stale_system_time() {
             return;
         }
-        let now = SystemTime::now();
-        for entry in persisted.entries {
-            if now > entry.stale_system_time() {
-                continue;
-            }
-            if crate::dnssec::message_is_bogus(&entry.response) {
-                continue;
-            }
-            let original_time = entry.original_system_time();
-            let valid_until = entry.valid_system_time();
-            let stale_until = entry.stale_system_time();
-            self.memory.insert(
-                entry.key,
-                CacheEntry {
-                    response: entry.response,
-                    original_time,
-                    valid_until,
-                    stale_until,
-                },
-            );
+        if crate::dnssec::message_is_bogus(&entry.response) {
+            return;
         }
+        let original_time = entry.original_system_time();
+        let valid_until = entry.valid_system_time();
+        let stale_until = entry.stale_system_time();
+        self.memory.insert(
+            entry.key,
+            CacheEntry {
+                response: entry.response,
+                original_time,
+                valid_until,
+                stale_until,
+            },
+        );
+    }
+}
+
+struct CacheLoaderSeed<'a>(&'a PersistentDnsCache);
+
+impl<'de> DeserializeSeed<'de> for CacheLoaderSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(CacheLoaderVisitor(self.0))
+    }
+}
+
+struct CacheLoaderVisitor<'a>(&'a PersistentDnsCache);
+
+impl<'de> Visitor<'de> for CacheLoaderVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a persistent cache object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut policy: Option<String> = None;
+        let mut seen_entries = false;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "policy" => policy = Some(map.next_value()?),
+                "entries" => {
+                    seen_entries = true;
+                    map.next_value_seed(EntriesSeed {
+                        cache: self.0,
+                        now: SystemTime::now(),
+                    })?;
+                }
+                _ => return Err(de::Error::unknown_field(&key, &["policy", "entries"])),
+            }
+        }
+        let policy = policy.ok_or_else(|| de::Error::custom("missing policy"))?;
+        if policy != self.0.policy {
+            return Err(de::Error::custom(POLICY_MISMATCH_ERROR));
+        }
+        if !seen_entries {
+            return Err(de::Error::custom("missing entries"));
+        }
+        Ok(())
+    }
+}
+
+struct EntriesSeed<'a> {
+    cache: &'a PersistentDnsCache,
+    now: SystemTime,
+}
+
+impl<'de> DeserializeSeed<'de> for EntriesSeed<'_> {
+    type Value = usize;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(EntriesVisitor {
+            cache: self.cache,
+            now: self.now,
+        })
+    }
+}
+
+struct EntriesVisitor<'a> {
+    cache: &'a PersistentDnsCache,
+    now: SystemTime,
+}
+
+impl<'de> Visitor<'de> for EntriesVisitor<'_> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence of persistent cache entries")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut count = 0_usize;
+        while let Some(entry) = seq.next_element::<PersistedEntry>()? {
+            self.cache.insert_loaded_entry(entry, self.now);
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
