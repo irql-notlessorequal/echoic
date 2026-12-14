@@ -45,6 +45,7 @@ const DEFAULT_MAX_DOH_BODY: usize = 65_535;
 const DEFAULT_MAX_DOH_URI: usize = 8_192;
 const MAX_DOH_URI_LIMIT: usize = 65_536;
 const MAX_CONFIG_DURATION: Duration = Duration::from_secs(86_400);
+const MAX_LANDING_PAGE_BYTES: usize = 1_048_576;
 const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
 const DEFAULT_MAX_INFLIGHT_QUERIES: usize = 2_048;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -493,22 +494,12 @@ impl Config {
         }
     }
     fn validate_landing_page(&self, errors: &mut Vec<String>) {
-        const MAX_LANDING_PAGE_BYTES: usize = 1_048_576;
         for (label, path) in [
             ("html", &self.landing_page.html),
             ("css", &self.landing_page.css),
         ] {
             if let Some(path) = path {
-                if let Ok(metadata) = fs::metadata(path)
-                    && metadata.len() > MAX_LANDING_PAGE_BYTES as u64
-                {
-                    errors.push(format!(
-                        "landing_page.{} is larger than {} bytes",
-                        label, MAX_LANDING_PAGE_BYTES
-                    ));
-                    continue;
-                }
-                match fs::read_to_string(path) {
+                match LandingPageConfig::read_bounded(path) {
                     Ok(contents) if contents.trim().is_empty() => {
                         errors.push(format!("landing_page.{} must not be empty", label));
                     }
@@ -826,10 +817,20 @@ pub struct LandingPageConfig {
 }
 
 impl LandingPageConfig {
+    pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
+        use std::io::Read as _;
+
+        let mut contents = String::new();
+        fs::File::open(path)?
+            .take(MAX_LANDING_PAGE_BYTES as u64 + 1)
+            .read_to_string(&mut contents)?;
+        Ok(contents)
+    }
+
     fn read_optional(path: &Option<PathBuf>) -> Result<Option<String>, ConfigError> {
         path.as_ref()
             .map(|path| {
-                fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                Self::read_bounded(path).map_err(|source| ConfigError::Read {
                     path: path.clone(),
                     source,
                 })
@@ -1694,6 +1695,14 @@ hostname = "dns.example.com"
             css_path.display()
         );
         Config::from_toml_str(&config).expect("landing page files should be valid");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_landing_read_stops_at_the_limit_on_unbounded_files() {
+        let contents =
+            LandingPageConfig::read_bounded(Path::new("/dev/zero")).expect("bounded read finishes");
+        assert_eq!(contents.len(), MAX_LANDING_PAGE_BYTES + 1);
     }
 
     #[test]
