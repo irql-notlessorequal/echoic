@@ -30,6 +30,18 @@ fn start_server() -> (Child, u16) {
 }
 
 fn start_server_with_listener(listener_extra: &str, limits: &str) -> (Child, u16) {
+    start_server_with_config(listener_extra, limits, 1024)
+}
+
+fn start_server_with_body_limit(max_doh_body: usize) -> (Child, u16) {
+    start_server_with_config("", TEST_DOH_LIMITS, max_doh_body)
+}
+
+fn start_server_with_config(
+    listener_extra: &str,
+    limits: &str,
+    max_doh_body: usize,
+) -> (Child, u16) {
     let dir = tempfile::tempdir().expect("tempdir");
     let cert = generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
     let cert_path = dir.path().join("cert.pem");
@@ -63,7 +75,7 @@ limits = {limits}
 {listener_extra}
 
 [server_limits]
-max_doh_body = 1024
+max_doh_body = {max_doh_body}
 max_doh_uri = 1024
 query_timeout = "5s"
 idle_timeout = "5s"
@@ -890,6 +902,99 @@ async fn doh_resolves_valid_queries_over_http1_and_http2() {
 
     runtime.token.cancel();
     let _ = runtime.task.await;
+}
+
+#[tokio::test]
+async fn head_request_returns_405_without_consuming_rate_budget() {
+    let (child, port) = start_server_with_listener(
+        "",
+        "{ max_connections = 8, max_concurrent_requests = 8, qps = 1, burst = 1 }",
+    );
+    let base = format!("https://localhost:{}", port);
+
+    let output = Command::new("curl")
+        .arg("-sk")
+        .arg("-D")
+        .arg("-")
+        .arg("-o")
+        .arg("/dev/null")
+        .arg("--resolve")
+        .arg(format!("localhost:{}:127.0.0.1", port))
+        .arg("-H")
+        .arg("Host: localhost")
+        .arg("-X")
+        .arg("HEAD")
+        .arg(format!("{}/dns-query", base))
+        .output()
+        .expect("curl head");
+    let headers = String::from_utf8_lossy(&output.stdout);
+    assert!(headers.contains(" 405"), "headers: {headers}");
+    assert!(
+        headers.to_ascii_lowercase().contains("allow: get, post"),
+        "headers: {headers}"
+    );
+
+    // The single burst token must still be available for an admitted GET.
+    let output = Command::new("curl")
+        .arg("-sk")
+        .arg("-o")
+        .arg("/dev/null")
+        .arg("-w")
+        .arg("%{http_code}")
+        .arg("--resolve")
+        .arg(format!("localhost:{}:127.0.0.1", port))
+        .arg("-H")
+        .arg("Host: localhost")
+        .arg(format!("{}/dns-query?dns=!!!", base))
+        .output()
+        .expect("curl get");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "400");
+
+    stop(child);
+}
+
+#[tokio::test]
+async fn landing_rate_limit_returns_429_after_burst() {
+    let (child, port) = start_server_with_listener(
+        "",
+        "{ max_connections = 8, max_concurrent_requests = 8, qps = 1, burst = 1 }",
+    );
+    let base = format!("https://localhost:{}", port);
+
+    for expected in ["200", "429"] {
+        let output = Command::new("curl")
+            .arg("-sk")
+            .arg("-o")
+            .arg("/dev/null")
+            .arg("-w")
+            .arg("%{http_code}")
+            .arg("--resolve")
+            .arg(format!("localhost:{}:127.0.0.1", port))
+            .arg("-H")
+            .arg("Host: localhost")
+            .arg(format!("{base}/"))
+            .output()
+            .expect("curl landing");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+
+    stop(child);
+}
+
+#[tokio::test]
+async fn post_body_larger_than_the_http_buffer_is_read_to_completion() {
+    let (child, port) = start_server_with_body_limit(65_535);
+
+    let mut request = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/dns-message\r\nContent-Length: 32768\r\n\r\n"
+    )
+    .into_bytes();
+    request.extend_from_slice(&vec![b'x'; 32_768]);
+    let raw = raw_tls_exchange(port, &request).await;
+    let headers = String::from_utf8_lossy(&raw);
+    assert!(headers.starts_with("HTTP/1.1 400"), "headers: {headers}");
+
+    stop(child);
 }
 
 async fn connect_tls(port: u16) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
