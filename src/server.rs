@@ -644,6 +644,7 @@ async fn reload_once(
                     .unwrap_or_else(|| Arc::new(Semaphore::new(max_concurrent_requests)));
                 Some(Arc::new(ArcSwap::from_pointee(DohRuntimeState {
                     hostname: new_listener.hostname.clone().unwrap_or_default(),
+                    port: new_listener.address.port(),
                     max_concurrent_requests,
                     max_doh_body: new_config.server_limits.max_doh_body,
                     max_doh_uri: new_config.server_limits.max_doh_uri,

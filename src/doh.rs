@@ -53,6 +53,7 @@ const DNS_MEDIA_TYPE: &str = "application/dns-message";
 #[derive(Clone)]
 pub struct DohRuntimeState {
     pub hostname: String,
+    pub port: u16,
     pub max_concurrent_requests: usize,
     pub max_doh_body: usize,
     pub max_doh_uri: usize,
@@ -130,6 +131,7 @@ pub async fn start_doh_listener(
     let service = Arc::new(service);
     let doh_runtime = Arc::new(ArcSwap::from_pointee(DohRuntimeState {
         hostname: hostname.clone(),
+        port: listener.address.port(),
         max_concurrent_requests,
         max_doh_body,
         max_doh_uri,
@@ -364,7 +366,12 @@ async fn doh_guard(
     {
         return StatusCode::URI_TOO_LONG.into_response();
     }
-    if let Err(status) = validate_host(request.headers(), request.uri(), &runtime.hostname) {
+    if let Err(status) = validate_host(
+        request.headers(),
+        request.uri(),
+        &runtime.hostname,
+        runtime.port,
+    ) {
         return status.into_response();
     }
     let source = normalize_ip(peer.ip());
@@ -396,9 +403,16 @@ async fn dns_query(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(params): Query<DohQuery>,
     method: Method,
-    headers: HeaderMap,
     request: HttpRequest,
 ) -> Response {
+    if method != Method::GET && method != Method::POST {
+        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        response.headers_mut().insert(
+            axum::http::header::ALLOW,
+            HeaderValue::from_static("GET, POST"),
+        );
+        return response;
+    }
     let runtime = state.runtime.load_full();
     let max_doh_body = runtime.max_doh_body;
     let concurrency = runtime.concurrency.clone();
@@ -439,7 +453,7 @@ async fn dns_query(
             }
         }
         Method::POST => {
-            if !valid_content_type(&headers) {
+            if !valid_content_type(request.headers()) {
                 return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
             }
             if request
@@ -712,40 +726,55 @@ fn add_security_headers(response: &mut Response) {
         .or_insert(HeaderValue::from_static("nosniff"));
 }
 
-fn validate_host(headers: &HeaderMap, uri: &Uri, expected: &str) -> Result<(), StatusCode> {
-    let authority = uri.authority().map(|value| value.as_str().to_string());
-    let host_header = headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
+fn validate_host(
+    headers: &HeaderMap,
+    uri: &Uri,
+    expected: &str,
+    expected_port: u16,
+) -> Result<(), StatusCode> {
+    let authority = uri.authority().map(|value| value.as_str());
+    let host_header = headers.get(HOST).and_then(|value| value.to_str().ok());
+
+    let authority = authority
+        .map(|value| normalize_authority(value, expected_port))
+        .transpose()?;
+    let host_header = host_header
+        .map(|value| normalize_authority(value, expected_port))
+        .transpose()?;
 
     if let (Some(authority), Some(host_header)) = (&authority, &host_header)
-        && normalize_authority(authority) != normalize_authority(host_header)
+        && authority != host_header
     {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let raw = authority.or(host_header).ok_or(StatusCode::BAD_REQUEST)?;
-    let (name, _) = normalize_authority(&raw);
+    let (name, _) = authority.or(host_header).ok_or(StatusCode::BAD_REQUEST)?;
     if !name.eq_ignore_ascii_case(expected) {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(())
 }
 
-fn normalize_authority(value: &str) -> (String, Option<u16>) {
+fn normalize_authority(
+    value: &str,
+    default_port: u16,
+) -> Result<(String, Option<u16>), StatusCode> {
     let (name, port) = split_host_port(value);
     let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-    let port = port.and_then(|port| port.parse::<u16>().ok());
-    (name, port.filter(|port| *port != 443))
+    let port = match port {
+        Some(port) => Some(port.parse::<u16>().map_err(|_| StatusCode::BAD_REQUEST)?),
+        None => None,
+    };
+    let normalized_port = Some(port.unwrap_or(default_port)).filter(|port| *port != default_port);
+    Ok((name, normalized_port))
 }
 
 fn split_host_port(value: &str) -> (&str, Option<&str>) {
     if let Some(rest) = value.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
-        let host = &value[..=end];
-        let remainder = &value[end + 1..];
+        let host = &value[..=end + 1];
+        let remainder = &value[end + 2..];
         if let Some(port) = remainder.strip_prefix(':')
             && !port.is_empty()
             && port.chars().all(|ch| ch.is_ascii_digit())
@@ -894,6 +923,38 @@ mod tests {
             assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], seconds);
             assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         }
+    }
+
+    #[test]
+    fn authority_normalization_uses_the_listener_port_as_default() {
+        assert_eq!(
+            normalize_authority("[::1]:8443", 8443).expect("bracketed authority"),
+            ("[::1]".to_owned(), None)
+        );
+        assert_eq!(
+            normalize_authority("Example.COM.:443", 8443).expect("explicit port"),
+            ("example.com".to_owned(), Some(443))
+        );
+        assert_eq!(
+            normalize_authority("example.com", 8443).expect("implicit port"),
+            ("example.com".to_owned(), None)
+        );
+        assert!(normalize_authority("example.com:99999", 8443).is_err());
+    }
+
+    #[test]
+    fn host_validation_compares_authority_and_host_ports() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("example.com:8443"));
+        let uri = "https://example.com/dns-query".parse::<Uri>().expect("uri");
+        assert!(validate_host(&headers, &uri, "example.com", 8443).is_ok());
+
+        let mut mismatched = HeaderMap::new();
+        mismatched.insert(HOST, HeaderValue::from_static("example.com:443"));
+        assert_eq!(
+            validate_host(&mismatched, &uri, "example.com", 8443),
+            Err(StatusCode::BAD_REQUEST)
+        );
     }
 
     #[test]
