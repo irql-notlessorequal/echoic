@@ -264,7 +264,7 @@ pub async fn run_with_logging(
                 }
             }
         } else {
-            match start_listener(listener, service, config.server_limits.query_timeout).await {
+            match start_listener(listener, service).await {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     for runtime in &runtimes {

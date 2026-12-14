@@ -198,7 +198,7 @@ async fn start_config(config: &Config, validating: bool, inflight: usize) -> Tes
         config.logging.query_names,
         blocklist,
     );
-    let runtime = start_listener(listener, service, config.server_limits.query_timeout)
+    let runtime = start_listener(listener, service)
         .await
         .expect("start listener");
 

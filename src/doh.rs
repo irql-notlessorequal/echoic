@@ -415,7 +415,8 @@ async fn doh_guard(
         return status.into_response();
     }
     let source = normalize_ip(peer.ip());
-    if !state.service.acl().is_allowed(source, Protocol::Doh) {
+    let query_state = state.service.snapshot();
+    if !query_state.acl.is_allowed(source, Protocol::Doh) {
         state.service.stats().record_acl_denied();
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -423,7 +424,6 @@ async fn doh_guard(
         request.uri().path(),
         "/" | "/assets/landing.css" | "/metrics"
     ) {
-        let query_state = state.service.snapshot();
         if let Err(until) = query_state.rate_limiter.check_key(&RateKey::from(source)) {
             state.service.stats().record_rate_limited();
             return rate_limited_response(

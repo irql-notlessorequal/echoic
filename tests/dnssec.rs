@@ -708,13 +708,9 @@ async fn start_dnssec_server_with_protocol(
         config.logging.query_names,
         echoic::rpz::RpzPolicy::empty(),
     );
-    let runtime = start_listener(
-        &config.listeners[0],
-        service,
-        config.server_limits.query_timeout,
-    )
-    .await
-    .expect("start listener");
+    let runtime = start_listener(&config.listeners[0], service)
+        .await
+        .expect("start listener");
 
     DnssecServer { runtime, stats }
 }

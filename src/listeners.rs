@@ -21,7 +21,6 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use hickory_server::net::NetError;
@@ -80,7 +79,6 @@ impl ListenerRuntime {
 pub async fn start_listener(
     listener: &ListenerConfig,
     service: QueryService,
-    _request_timeout: Duration,
 ) -> anyhow::Result<ListenerRuntime> {
     if listener.protocol == Protocol::Tcp {
         return crate::dot::start_stream_listener(listener, service, None).await;

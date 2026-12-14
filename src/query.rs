@@ -301,10 +301,6 @@ impl QueryService {
         }
     }
 
-    pub fn rate_limiter(&self) -> Arc<KeyedRateLimiter> {
-        self.state.load().rate_limiter.clone()
-    }
-
     pub fn state(&self) -> Arc<ArcSwap<ListenerQueryState>> {
         self.state.clone()
     }
@@ -313,44 +309,8 @@ impl QueryService {
         Arc::clone(&*self.inflight.load())
     }
 
-    pub fn acl(&self) -> Arc<AclConfig> {
-        self.state.load().acl.clone()
-    }
-
     pub fn resolver(&self) -> Arc<dyn RecursiveResolver> {
         self.resolver.current()
-    }
-
-    pub fn validating(&self) -> bool {
-        self.resolver().is_validating()
-    }
-
-    pub fn refuse_any(&self) -> bool {
-        self.state.load().refuse_any
-    }
-
-    pub fn query_names(&self) -> bool {
-        self.state.load().query_names
-    }
-
-    pub fn edns_padding_block_size(&self) -> usize {
-        self.state.load().edns_padding_block_size
-    }
-
-    pub fn blocklist(&self) -> Arc<crate::rpz::RpzPolicy> {
-        self.state.load().blocklist.clone()
-    }
-
-    pub fn max_udp_payload(&self) -> u16 {
-        self.state.load().max_udp_payload
-    }
-
-    pub fn query_timeout(&self) -> Duration {
-        self.state.load().query_timeout
-    }
-
-    pub fn idle_timeout(&self) -> Duration {
-        self.state.load().idle_timeout
     }
 
     pub fn stats(&self) -> Arc<Stats> {

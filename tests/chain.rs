@@ -251,7 +251,7 @@ async fn start_inner(config: &Config, validating: bool, delay: Duration) -> Chai
         config.logging.query_names,
         blocklist,
     );
-    let runtime = start_listener(listener, service, config.server_limits.query_timeout)
+    let runtime = start_listener(listener, service)
         .await
         .expect("start listener");
 

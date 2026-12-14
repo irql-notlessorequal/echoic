@@ -273,12 +273,14 @@ async fn handle_dns_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (sender, mut responses) = tokio::sync::mpsc::channel::<Vec<u8>>(RESPONSE_QUEUE_CAPACITY);
     let response_handle = StreamResponseHandler { sender };
-    let writer_service = service.clone();
+    let query_state = service.state();
+    let writer_state = query_state.clone();
     let mut writers = JoinSet::new();
     writers.spawn(async move {
         while let Some(bytes) = responses.recv().await {
             let length = u16::try_from(bytes.len()).expect("encoded DNS message length");
-            let result = tokio::time::timeout(writer_service.query_timeout(), async {
+            let query_timeout = writer_state.load().query_timeout;
+            let result = tokio::time::timeout(query_timeout, async {
                 writer.write_u16(length).await?;
                 writer.write_all(&bytes).await?;
                 writer.flush().await
@@ -302,7 +304,7 @@ async fn handle_dns_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let mut read_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let bytes = loop {
             if queries.len() < MAX_CONNECTION_QUERIES && read_deadline.is_none() {
-                let idle_timeout = service.idle_timeout();
+                let idle_timeout = query_state.load().idle_timeout;
                 read_deadline = Some(Box::pin(tokio::time::sleep(idle_timeout)));
             }
             tokio::select! {
