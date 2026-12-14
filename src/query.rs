@@ -385,6 +385,13 @@ impl QueryService {
                 retry_after: None,
             });
         }
+        let permit = inflight.try_acquire_owned().map_err(|_| {
+            self.stats.record_overloaded();
+            AdmissionRejection {
+                reason: AdmissionError::Overloaded,
+                retry_after: None,
+            }
+        })?;
         if let Err(until) = state.rate_limiter.check_key(&RateKey::from(source)) {
             self.stats.record_rate_limited();
             return Err(AdmissionRejection {
@@ -392,13 +399,7 @@ impl QueryService {
                 retry_after: Some(until.wait_time_from(state.rate_limiter.clock().now())),
             });
         }
-        inflight.try_acquire_owned().map_err(|_| {
-            self.stats.record_overloaded();
-            AdmissionRejection {
-                reason: AdmissionError::Overloaded,
-                retry_after: None,
-            }
-        })
+        Ok(permit)
     }
 
     async fn reject<R: ResponseHandler>(
