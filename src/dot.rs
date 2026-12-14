@@ -255,7 +255,11 @@ impl ResponseHandler for StreamResponseHandler {
         let mut encoder = hickory_server::proto::serialize::binary::BinEncoder::new(&mut bytes);
         encoder.set_max_size(u16::MAX);
         let info = response.destructive_emit(&mut encoder)?;
-        self.sender.send(bytes).await.map_err(|_| {
+        let length = u16::try_from(bytes.len()).expect("encoded DNS message length");
+        let mut framed = Vec::with_capacity(bytes.len() + 2);
+        framed.extend_from_slice(&length.to_be_bytes());
+        framed.extend_from_slice(&bytes);
+        self.sender.send(framed).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DNS connection closed")
         })?;
         Ok(info)
@@ -277,10 +281,8 @@ async fn handle_dns_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut writers = JoinSet::new();
     writers.spawn(async move {
         while let Some(bytes) = responses.recv().await {
-            let length = u16::try_from(bytes.len()).expect("encoded DNS message length");
             let query_timeout = writer_state.load().query_timeout;
             let result = tokio::time::timeout(query_timeout, async {
-                writer.write_u16(length).await?;
                 writer.write_all(&bytes).await?;
                 writer.flush().await
             })
