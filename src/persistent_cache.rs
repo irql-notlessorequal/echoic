@@ -38,6 +38,7 @@ const MAGIC: &[u8; 8] = b"ECHCACHE";
 const FORMAT_VERSION: u32 = 2;
 const PAYLOAD_LENGTH_OFFSET: u64 = (MAGIC.len() + size_of::<u32>()) as u64;
 const HEADER_LENGTH: usize = MAGIC.len() + size_of::<u32>() + size_of::<u64>();
+const FLUSH_BUFFER_CAPACITY: usize = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey {
@@ -75,6 +76,15 @@ struct PersistedCache {
 
 struct CacheExpiry;
 
+fn entry_expiry(value: &CacheEntry) -> Option<Duration> {
+    Some(
+        value
+            .stale_until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    )
+}
+
 impl Expiry<CacheKey, CacheEntry> for CacheExpiry {
     fn expire_after_create(
         &self,
@@ -82,11 +92,7 @@ impl Expiry<CacheKey, CacheEntry> for CacheExpiry {
         value: &CacheEntry,
         _current_time: std::time::Instant,
     ) -> Option<Duration> {
-        value
-            .stale_until
-            .duration_since(SystemTime::now())
-            .ok()
-            .or(Some(Duration::ZERO))
+        entry_expiry(value)
     }
 
     fn expire_after_read(
@@ -97,11 +103,7 @@ impl Expiry<CacheKey, CacheEntry> for CacheExpiry {
         _last_modified: Option<Duration>,
         _last_accessed: std::time::Instant,
     ) -> Option<Duration> {
-        value
-            .stale_until
-            .duration_since(SystemTime::now())
-            .ok()
-            .or(Some(Duration::ZERO))
+        entry_expiry(value)
     }
 
     fn expire_after_update(
@@ -111,22 +113,18 @@ impl Expiry<CacheKey, CacheEntry> for CacheExpiry {
         _current_time: std::time::Instant,
         _last_modified: Option<Duration>,
     ) -> Option<Duration> {
-        value
-            .stale_until
-            .duration_since(SystemTime::now())
-            .ok()
-            .or(Some(Duration::ZERO))
+        entry_expiry(value)
     }
 }
 
 pub struct PersistentDnsCache {
     memory: Cache<CacheKey, CacheEntry>,
     config: CacheConfig,
-    path: Option<PathBuf>,
     policy: String,
     generation: AtomicU64,
     flushed: AtomicU64,
     io_lock: Mutex<()>,
+    insert_lock: Mutex<()>,
 }
 
 struct CacheSnapshot<'a>(&'a PersistentDnsCache);
@@ -164,13 +162,6 @@ impl Serialize for CacheEntries<'_> {
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl PersistentDnsCache {
-    pub async fn open(config: &CacheConfig) -> Self {
-        let config = config.clone();
-        tokio::task::spawn_blocking(move || Self::new(&config))
-            .await
-            .expect("persistent cache load task failed")
-    }
-
     pub async fn open_for_policy(config: &CacheConfig, policy: String, load: bool) -> Self {
         let config = config.clone();
         tokio::task::spawn_blocking(move || {
@@ -188,7 +179,7 @@ impl PersistentDnsCache {
         .expect("persistent cache load task failed")
     }
 
-    pub fn new(config: &CacheConfig) -> Self {
+    pub(crate) fn new(config: &CacheConfig) -> Self {
         let memory = Cache::builder()
             .max_capacity(config.max_entries)
             .expire_after(CacheExpiry)
@@ -197,11 +188,11 @@ impl PersistentDnsCache {
         let cache = Self {
             memory,
             config: config.clone(),
-            path: config.path.clone(),
             policy: String::new(),
             generation: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             io_lock: Mutex::new(()),
+            insert_lock: Mutex::new(()),
         };
 
         if config.persistent {
@@ -246,8 +237,7 @@ impl PersistentDnsCache {
             return;
         }
 
-        let ttl = response_ttl(&message, self.config.max_ttl);
-        let valid_for = ttl.min(self.config.max_ttl);
+        let valid_for = response_ttl(&message, self.config.max_ttl);
         if valid_for.is_zero() {
             return;
         }
@@ -264,6 +254,10 @@ impl PersistentDnsCache {
             stale_until: now + valid_for + stale_for,
         };
 
+        let _guard = self
+            .insert_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.memory.insert(key, entry);
         if self.config.persistent {
             self.generation.fetch_add(1, Ordering::Relaxed);
@@ -275,12 +269,16 @@ impl PersistentDnsCache {
             .io_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let _insert_guard = self
+            .insert_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.memory.invalidate_all();
         let result = if self.config.persistent
-            && let Some(path) = &self.path
+            && let Some(path) = &self.config.path
             && path.exists()
         {
-            fs::remove_file(path)
+            fs::remove_file(path).and_then(|()| sync_parent_dir(path))
         } else {
             Ok(())
         };
@@ -309,7 +307,7 @@ impl PersistentDnsCache {
             return Ok(());
         }
 
-        let Some(path) = &self.path else {
+        let Some(path) = &self.config.path else {
             return Ok(());
         };
 
@@ -323,7 +321,7 @@ impl PersistentDnsCache {
             file.write_all(MAGIC)?;
             file.write_all(&FORMAT_VERSION.to_le_bytes())?;
             file.write_all(&0u64.to_le_bytes())?;
-            let mut writer = BufWriter::new(file);
+            let mut writer = BufWriter::with_capacity(FLUSH_BUFFER_CAPACITY, file);
             serde_json::to_writer(&mut writer, &CacheSnapshot(self)).map_err(io::Error::other)?;
             writer.flush()?;
             let mut file = writer.into_inner().map_err(io::Error::other)?;
@@ -331,7 +329,8 @@ impl PersistentDnsCache {
             file.seek(SeekFrom::Start(PAYLOAD_LENGTH_OFFSET))?;
             file.write_all(&payload_len.to_le_bytes())?;
             file.sync_all()?;
-            fs::rename(&temp_path, path)
+            fs::rename(&temp_path, path)?;
+            sync_parent_dir(path)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp_path);
@@ -356,7 +355,7 @@ impl PersistentDnsCache {
     }
 
     fn load(&self) {
-        let Some(path) = &self.path else {
+        let Some(path) = &self.config.path else {
             return;
         };
 
@@ -422,6 +421,9 @@ impl PersistentDnsCache {
             if now > entry.stale_system_time() {
                 continue;
             }
+            if crate::dnssec::message_is_bogus(&entry.response) {
+                continue;
+            }
             let original_time = entry.original_system_time();
             let valid_until = entry.valid_system_time();
             let stale_until = entry.stale_system_time();
@@ -471,7 +473,7 @@ fn unix_nanos(time: SystemTime) -> u32 {
 
 fn response_ttl(message: &Message, max_ttl: Duration) -> Duration {
     let mut min_ttl = None;
-    for records in [&message.answers, &message.authorities, &message.additionals] {
+    for records in [&message.answers, &message.authorities] {
         for record in records {
             let ttl = Duration::from_secs(u64::from(record.ttl));
             min_ttl = Some(min_ttl.map_or(ttl, |current: Duration| current.min(ttl)));
@@ -482,6 +484,9 @@ fn response_ttl(message: &Message, max_ttl: Duration) -> Duration {
 
 fn decrement_message(mut message: Message, elapsed: Duration) -> Message {
     let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
+    if elapsed == 0 {
+        return message;
+    }
     for records in [
         &mut message.answers,
         &mut message.authorities,
@@ -505,6 +510,17 @@ fn zero_ttl_message(mut message: Message) -> Message {
         }
     }
     message
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let directory = match parent {
+        Some(parent) => fs::File::open(parent)?,
+        None => fs::File::open(".")?,
+    };
+    directory.sync_all()
 }
 
 fn unique_sibling(path: &Path, extension: &str) -> PathBuf {
