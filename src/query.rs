@@ -738,39 +738,15 @@ impl QueryService {
 
         match response_handle.send_response(response).await {
             Ok(info) => {
-                if counted {
-                    self.stats.record(self.protocol);
-                    if response_code == ResponseCode::ServFail {
-                        self.stats.record_servfail();
-                    }
-                    self.stats.record_latency(started.elapsed());
-                }
-                let elapsed_ms = started.elapsed().as_millis();
-                let query = queries.queries().first();
-                if state.query_names {
-                    tracing::debug!(
-                        listener = %self.listener_name,
-                        protocol = self.protocol.as_str(),
-                        src = %source.ip(),
-                        name = query.map(|query| query.name().to_string()),
-                        qtype = query.map(|query| query.query_type().to_string()),
-                        rcode = %response_code,
-                        elapsed_ms,
-                        dnssec = false,
-                        "query completed"
-                    );
-                } else {
-                    tracing::debug!(
-                        listener = %self.listener_name,
-                        protocol = self.protocol.as_str(),
-                        src = %source.ip(),
-                        qtype = query.map(|query| query.query_type().to_string()),
-                        rcode = %response_code,
-                        elapsed_ms,
-                        dnssec = false,
-                        "query completed"
-                    );
-                }
+                self.record_completion(
+                    source.ip(),
+                    queries.queries().first(),
+                    response_code,
+                    state,
+                    started,
+                    false,
+                    counted,
+                );
 
                 info
             }
@@ -976,20 +952,42 @@ impl QueryService {
         authentic_data: bool,
         counted: bool,
     ) {
+        self.record_completion(
+            request.src().ip(),
+            request.queries.queries().first(),
+            response_code,
+            state,
+            started,
+            authentic_data,
+            counted,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_completion(
+        &self,
+        source: std::net::IpAddr,
+        query: Option<&hickory_server::proto::op::LowerQuery>,
+        response_code: ResponseCode,
+        state: &ListenerQueryState,
+        started: Instant,
+        authentic_data: bool,
+        counted: bool,
+    ) {
+        let elapsed = started.elapsed();
         if counted {
             self.stats.record(self.protocol);
             if response_code == ResponseCode::ServFail {
                 self.stats.record_servfail();
             }
-            self.stats.record_latency(started.elapsed());
+            self.stats.record_latency(elapsed);
         }
-        let elapsed_ms = started.elapsed().as_millis();
+        let elapsed_ms = elapsed.as_millis();
         if state.query_names {
-            let query = request.queries.queries().first();
             tracing::debug!(
                 listener = %self.listener_name,
                 protocol = self.protocol.as_str(),
-                src = %request.src().ip(),
+                src = %source,
                 name = query.map(|query| query.name().to_string()),
                 qtype = query.map(|query| query.query_type().to_string()),
                 rcode = %response_code,
@@ -998,11 +996,10 @@ impl QueryService {
                 "query completed"
             );
         } else {
-            let query = request.queries.queries().first();
             tracing::debug!(
                 listener = %self.listener_name,
                 protocol = self.protocol.as_str(),
-                src = %request.src().ip(),
+                src = %source,
                 qtype = query.map(|query| query.query_type().to_string()),
                 rcode = %response_code,
                 elapsed_ms,
