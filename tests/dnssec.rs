@@ -839,6 +839,29 @@ async fn validates_secure_insecure_and_bogus_answers() {
 }
 
 #[tokio::test]
+async fn cd_bit_does_not_bypass_dnssec_validation() {
+    let server = start_dnssec_server_with_validation(true).await;
+
+    let mut bogus_query = query("www.bogus.example.", RecordType::A);
+    bogus_query.metadata.checking_disabled = true;
+    let bogus = udp_query(server.runtime.bound_address, bogus_query).await;
+    assert_eq!(bogus.metadata.response_code, ResponseCode::ServFail);
+    assert!(bogus.answers.is_empty());
+    assert!(!bogus.metadata.authentic_data);
+
+    let mut secure_query = query("www.sub.example.", RecordType::A);
+    secure_query.metadata.checking_disabled = true;
+    let secure = udp_query(server.runtime.bound_address, secure_query).await;
+    assert_eq!(secure.metadata.response_code, ResponseCode::NoError);
+    assert!(secure.metadata.authentic_data);
+    assert!(secure.answers.iter().any(|record| {
+        matches!(record.data, RData::A(address) if address.0 == Ipv4Addr::new(192, 0, 2, 10))
+    }));
+
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn cross_zone_cname_with_nodata_authority_is_not_bogus() {
     let server = start_dnssec_server_with_validation(true).await;
 

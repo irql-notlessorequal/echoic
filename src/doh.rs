@@ -999,6 +999,29 @@ mod tests {
     }
 
     #[test]
+    fn decode_dns_accepts_padded_and_unpadded_urlsafe_input() {
+        let expected = vec![1, 2, 3, 4];
+        assert_eq!(decode_dns("AQIDBA==", 16).expect("padded"), expected);
+        assert_eq!(decode_dns("AQIDBA", 16).expect("unpadded"), expected);
+    }
+
+    #[test]
+    fn decode_dns_rejects_standard_alphabet_whitespace_and_empty_input() {
+        for value in ["+/8=", "AQID BA", "", "!!!"] {
+            assert_eq!(
+                decode_dns(value, 16),
+                Err(StatusCode::BAD_REQUEST),
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_dns_rejects_decoded_input_over_the_limit() {
+        assert_eq!(decode_dns("AQIDBA", 3), Err(StatusCode::URI_TOO_LONG));
+    }
+
+    #[test]
     fn authority_normalization_uses_the_listener_port_as_default() {
         assert_eq!(
             normalize_authority("[::1]:8443", 8443).expect("bracketed authority"),
