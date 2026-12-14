@@ -182,7 +182,13 @@ impl UpstreamPacer {
     }
 
     fn register(self: &Arc<Self>, ip: IpAddr, message: &Message) -> Registration {
-        let resolution = RESOLUTION.try_with(Arc::clone).ok();
+        let Some(resolution) = RESOLUTION.try_with(Arc::clone).ok() else {
+            return Registration {
+                pacer: self.clone(),
+                resolution: None,
+                keys: Vec::new(),
+            };
+        };
         let keys = message
             .queries
             .iter()
@@ -193,18 +199,18 @@ impl UpstreamPacer {
                 class: query.query_class(),
             })
             .collect::<Vec<_>>();
-        if let Some(resolution) = &resolution {
+        {
             let mut requests = self.requests.lock().unwrap();
             for key in &keys {
                 requests
                     .entry(key.clone())
                     .or_default()
-                    .push(Arc::downgrade(resolution));
+                    .push(Arc::downgrade(&resolution));
             }
         }
         Registration {
             pacer: self.clone(),
-            resolution,
+            resolution: Some(resolution),
             keys,
         }
     }
