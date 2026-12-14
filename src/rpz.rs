@@ -217,9 +217,11 @@ impl RpzPolicy {
         if self.exact.is_empty() && self.wildcards.is_empty() {
             return None;
         }
-        let lower = LowerName::new(name);
-        if let Some(action) = self.exact.get(&lower) {
-            return Some(action.clone());
+        if !self.exact.is_empty() {
+            let lower = LowerName::new(name);
+            if let Some(action) = self.exact.get(&lower) {
+                return Some(action.clone());
+            }
         }
         if self.wildcards.is_empty() {
             return None;

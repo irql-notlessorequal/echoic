@@ -878,11 +878,19 @@ fn recursor_signature(config: &Config) -> anyhow::Result<String> {
         None
     };
 
+    let effective_dnssec = if config.dnssec.enabled && config.dnssec.validate {
+        config.dnssec.clone()
+    } else {
+        let mut dnssec = config.dnssec.clone();
+        dnssec.trust_anchor = None;
+        dnssec
+    };
+
     Ok(format!(
         "{}{:?}{:?}{:?}{:?}{:?}",
         env!("CARGO_PKG_VERSION"),
         recursor,
-        config.dnssec,
+        effective_dnssec,
         config.cache,
         root_bytes,
         trust_bytes
@@ -1005,11 +1013,13 @@ mod tests {
         fs::remove_file(&hints).unwrap();
         assert!(recursor_signature(&config).is_err());
 
-        let disabled = Config::from_toml_str(
+        let mut disabled = Config::from_toml_str(
             "[dnssec]\nenabled = false\ntrust_anchor = '/nonexistent/root.key'\n[[listeners]]\nname = 'test'\nprotocol = 'udp'\naddress = '127.0.0.1:0'",
         )
         .unwrap();
-        assert!(recursor_signature(&disabled).is_ok());
+        let disabled_signature = recursor_signature(&disabled).unwrap();
+        disabled.dnssec.trust_anchor = Some("root.key".into());
+        assert_eq!(recursor_signature(&disabled).unwrap(), disabled_signature);
     }
 
     #[test]
