@@ -273,7 +273,10 @@ pub async fn build_chain(
                     (false, proofs)
                 } else {
                     let signatures = collect_rrsigs(&message.answers, &cut.name, RecordType::DS);
-                    if signatures.is_empty() {
+                    if signatures.is_empty()
+                        || !ds.iter().all(|record| record.proof.is_secure())
+                        || !signatures.iter().all(|record| record.proof.is_secure())
+                    {
                         return ChainReply::Empty;
                     }
                     let mut records = ds;
@@ -452,6 +455,7 @@ fn has_rrsig(records: &[Record], covered: RecordType) -> bool {
 fn collect_negative_proofs(records: &[Record]) -> Vec<Record> {
     records
         .iter()
+        .filter(|record| record.proof.is_secure())
         .filter(|record| match record.record_type() {
             RecordType::NSEC | RecordType::NSEC3 => true,
             RecordType::RRSIG => {
