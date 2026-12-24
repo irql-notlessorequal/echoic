@@ -744,7 +744,7 @@ fn file_response(
         && headers
             .get(IF_NONE_MATCH)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case(etag))
+            .is_some_and(|value| etag_matches(value, etag))
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -768,6 +768,17 @@ fn file_response(
             bytes.clone()
         }))
         .unwrap()
+}
+
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*"
+            || candidate
+                .strip_prefix("W/")
+                .unwrap_or(candidate)
+                .eq_ignore_ascii_case(etag)
+    })
 }
 
 fn normalize_segments(path: &str) -> Option<Vec<String>> {
@@ -1210,5 +1221,16 @@ mod tests {
             &snapshot,
         );
         assert_eq!(rendered, "example.com 1 0.0% 0 {{unknown}}");
+    }
+
+    #[test]
+    fn etag_matches_strong_weak_list_and_star_forms() {
+        assert!(etag_matches("\"a\"", "\"a\""));
+        assert!(etag_matches("W/\"a\"", "\"a\""));
+        assert!(etag_matches("\"x\", \"a\"", "\"a\""));
+        assert!(etag_matches(" \"x\" , W/\"a\" ", "\"a\""));
+        assert!(etag_matches("*", "\"a\""));
+        assert!(!etag_matches("\"x\"", "\"a\""));
+        assert!(!etag_matches("", "\"a\""));
     }
 }
