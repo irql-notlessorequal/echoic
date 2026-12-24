@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -810,10 +810,11 @@ pub struct WebConfig {
 }
 
 impl WebConfig {
-    pub fn content_security_policy(&self) -> String {
+    pub fn content_security_policy(&self) -> Arc<str> {
         self.content_security_policy
             .clone()
-            .unwrap_or_else(|| DEFAULT_CONTENT_SECURITY_POLICY.to_owned())
+            .map(Arc::from)
+            .unwrap_or_else(|| Arc::from(DEFAULT_CONTENT_SECURITY_POLICY))
     }
 }
 
@@ -1659,7 +1660,7 @@ hostname = "dns.example.com"
         let parsed = Config::from_toml_str(&config).expect("web root should be valid");
         assert_eq!(parsed.web.root, Some(root));
         assert_eq!(
-            parsed.web.content_security_policy(),
+            &*parsed.web.content_security_policy(),
             DEFAULT_CONTENT_SECURITY_POLICY
         );
     }

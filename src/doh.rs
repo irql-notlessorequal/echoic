@@ -66,7 +66,7 @@ pub struct DohRuntimeState {
     pub tcp_notsent_lowat: u32,
     pub concurrency: Arc<Semaphore>,
     pub web: Option<Arc<WebSnapshot>>,
-    pub content_security_policy: String,
+    pub content_security_policy: Arc<str>,
 }
 
 fn embedded_css() -> &'static (axum::body::Bytes, String) {
@@ -130,7 +130,7 @@ pub struct DohListenerParams {
     pub max_doh_uri: usize,
     pub hostname: String,
     pub web: Option<Arc<WebSnapshot>>,
-    pub content_security_policy: String,
+    pub content_security_policy: Arc<str>,
     pub ready: Arc<AtomicBool>,
 }
 
@@ -700,28 +700,31 @@ async fn web_fallback(
                     }
                     None => StatusCode::NOT_FOUND.into_response(),
                 }
-            } else if let Some(file) = web.get(&segments.join("/")) {
-                file_response(
-                    &file.bytes,
-                    file.content_type,
-                    STATIC_CACHE_CONTROL,
-                    Some(&file.etag),
-                    &headers,
-                    head,
-                )
             } else {
-                let mut index_path = segments.join("/");
-                index_path.push_str("/index.html");
-                match web.get(&index_path) {
-                    Some(file) => file_response(
+                let joined = segments.join("/");
+                if let Some(file) = web.get(&joined) {
+                    file_response(
                         &file.bytes,
                         file.content_type,
                         STATIC_CACHE_CONTROL,
                         Some(&file.etag),
                         &headers,
                         head,
-                    ),
-                    None => StatusCode::NOT_FOUND.into_response(),
+                    )
+                } else {
+                    let mut index_path = joined;
+                    index_path.push_str("/index.html");
+                    match web.get(&index_path) {
+                        Some(file) => file_response(
+                            &file.bytes,
+                            file.content_type,
+                            STATIC_CACHE_CONTROL,
+                            Some(&file.etag),
+                            &headers,
+                            head,
+                        ),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
                 }
             }
         }

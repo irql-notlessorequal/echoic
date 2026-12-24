@@ -214,8 +214,9 @@ address = "127.0.0.1:0"
                         max_doh_uri: 8_192,
                         hostname: "localhost".to_string(),
                         web: None,
-                        content_security_policy: echoic::config::DEFAULT_CONTENT_SECURITY_POLICY
-                            .to_owned(),
+                        content_security_policy: std::sync::Arc::from(
+                            echoic::config::DEFAULT_CONTENT_SECURITY_POLICY,
+                        ),
                         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     },
                 )
