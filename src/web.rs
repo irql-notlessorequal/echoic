@@ -45,6 +45,7 @@ pub struct WebSnapshot {
 pub struct FileFingerprint {
     pub len: u64,
     pub modified: SystemTime,
+    pub inode: u64,
 }
 
 pub type WebFingerprint = BTreeMap<String, FileFingerprint>;
@@ -241,6 +242,7 @@ impl LoadState {
                     modified: metadata
                         .modified()
                         .with_context(|| format!("failed to inspect {}", path.display()))?,
+                    inode: std::os::unix::fs::MetadataExt::ino(metadata),
                 },
             );
         }
