@@ -13,7 +13,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,10 +83,8 @@ impl WebSnapshot {
             index_html: None,
             total_bytes: 0,
             file_count: 0,
-            visited_dirs: HashSet::new(),
         };
-        state.visited_dirs.insert(canonical_root.clone());
-        state.walk(&canonical_root, "")?;
+        state.walk(&canonical_root, "", &mut vec![canonical_root.clone()])?;
         Ok(Arc::new(Self {
             files: state.files,
             index_html: state.index_html,
@@ -109,11 +107,15 @@ struct LoadState {
     index_html: Option<String>,
     total_bytes: usize,
     file_count: usize,
-    visited_dirs: HashSet<PathBuf>,
 }
 
 impl LoadState {
-    fn walk(&mut self, dir: &Path, prefix: &str) -> anyhow::Result<()> {
+    fn walk(
+        &mut self,
+        dir: &Path,
+        prefix: &str,
+        ancestors: &mut Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
         let mut entries: Vec<_> = fs::read_dir(dir)
             .with_context(|| format!("failed to read directory {}", dir.display()))?
             .collect::<Result<_, _>>()
@@ -148,10 +150,13 @@ impl LoadState {
                 path.clone()
             };
             if resolved.is_dir() {
-                if !self.visited_dirs.insert(resolved.clone()) {
+                if ancestors.contains(&resolved) {
                     bail!("web root contains a directory cycle at {}", relative);
                 }
-                self.walk(&resolved, &relative)?;
+                ancestors.push(resolved.clone());
+                let result = self.walk(&resolved, &relative, ancestors);
+                ancestors.pop();
+                result?;
             } else if resolved.is_file() {
                 self.load_file(&resolved, &relative)?;
             } else {
@@ -351,6 +356,36 @@ mod tests {
         let outside = directory.path().join("outside.txt");
         fs::write(&outside, "secret").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+        assert!(WebSnapshot::load(&root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_alias_loads_and_ancestor_cycle_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/page.txt"), "page").unwrap();
+        std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        let snapshot = WebSnapshot::load(&root).unwrap();
+        assert_eq!(
+            snapshot
+                .get("alias/page.txt")
+                .expect("alias page")
+                .bytes
+                .as_ref(),
+            b"page"
+        );
+        assert_eq!(
+            snapshot
+                .get("real/page.txt")
+                .expect("real page")
+                .bytes
+                .as_ref(),
+            b"page"
+        );
+
+        std::os::unix::fs::symlink(&root, root.join("real/loop")).unwrap();
         assert!(WebSnapshot::load(&root).is_err());
     }
 }
