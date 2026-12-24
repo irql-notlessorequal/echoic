@@ -82,6 +82,7 @@ impl WebSnapshot {
             files: HashMap::new(),
             index_html: None,
             total_bytes: 0,
+            file_count: 0,
             visited_dirs: HashSet::new(),
         };
         state.visited_dirs.insert(canonical_root.clone());
@@ -107,6 +108,7 @@ struct LoadState {
     files: HashMap<String, WebFile>,
     index_html: Option<String>,
     total_bytes: usize,
+    file_count: usize,
     visited_dirs: HashSet<PathBuf>,
 }
 
@@ -160,9 +162,10 @@ impl LoadState {
     }
 
     fn load_file(&mut self, path: &Path, relative: &str) -> anyhow::Result<()> {
-        if self.files.len() >= self.limits.max_files {
+        if self.file_count >= self.limits.max_files {
             bail!("web root exceeds {} files", self.limits.max_files);
         }
+        self.file_count += 1;
         let metadata =
             fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
         if metadata.len() > self.limits.max_file_bytes as u64 {
@@ -191,20 +194,21 @@ impl LoadState {
                 self.limits.max_total_bytes
             );
         }
-        let etag = content_etag(&bytes);
         if relative == "index.html" {
-            let text = String::from_utf8(bytes.clone())
+            let text = String::from_utf8(bytes)
                 .map_err(|_| anyhow::anyhow!("web root index.html is not valid UTF-8"))?;
             self.index_html = Some(text);
+        } else {
+            let etag = content_etag(&bytes);
+            self.files.insert(
+                relative.to_owned(),
+                WebFile {
+                    bytes: axum::body::Bytes::from(bytes),
+                    content_type: content_type(relative),
+                    etag,
+                },
+            );
         }
-        self.files.insert(
-            relative.to_owned(),
-            WebFile {
-                bytes: axum::body::Bytes::from(bytes),
-                content_type: content_type(relative),
-                etag,
-            },
-        );
         Ok(())
     }
 }
@@ -270,6 +274,7 @@ mod tests {
 
         let snapshot = WebSnapshot::load(root).unwrap();
         assert_eq!(snapshot.index_html(), Some("<h1>{{hostname}}</h1>"));
+        assert!(snapshot.get("index.html").is_none());
         let security = snapshot
             .get(".well-known/security.txt")
             .expect("security.txt");
