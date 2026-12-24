@@ -1,6 +1,6 @@
 # Echoic configuration reference
 
-Echoic reads one TOML file. The default path is `/etc/echoic/echoic.toml`; `--config` overrides it. Relative `cert`, `key`, `root_hints`, `trust_anchor`, `landing_page` file, and `rpz_paths` entries resolve against the directory containing the config file. Every table rejects unknown fields. `echoic --check-config` validates structure and semantics without binding sockets and prints `configuration OK` on success.
+Echoic reads one TOML file. The default path is `/etc/echoic/echoic.toml`; `--config` overrides it. Relative `cert`, `key`, `root_hints`, `trust_anchor`, `web.root`, and `rpz_paths` entries resolve against the directory containing the config file. Every table rejects unknown fields. `echoic --check-config` validates structure and semantics without binding sockets and prints `configuration OK` on success.
 
 Durations use humantime syntax such as `"10s"`, `"200ms"`, or `"3600s"`.
 
@@ -126,11 +126,20 @@ Rules:
 - Multiple LocalData records for one trigger merge into one answer.
 - Supported actions follow RPZ conventions: NXDOMAIN, NODATA, passthru, drop, TCP-only, redirect by CNAME target, and local data records.
 
-## Landing page
+## Web root
 
-`landing_page.html` and `landing_page.css` are optional file paths resolved against the config directory. Omitted fields use the embedded defaults. Files must be non-empty UTF-8 and at most 1 MiB. Custom HTML may use `{{name}}` or `{{ name }}` placeholders for `hostname`, `udp`, `tcp`, `dot`, `doh`, `total`, `blocked`, `cache_hits`, `cache_misses`, `cache_hit_rate`, `acl_denied`, `rate_limited`, `overloaded`, and `servfail`. Unknown placeholders pass through literally.
+| Key | Default | Meaning |
+|---|---|---|
+| `root` | none | Directory served on every DoH listener for paths other than the reserved routes. |
+| `content_security_policy` | `default-src 'none'; style-src 'self'` | CSP header value on DoH responses. Must be non-empty printable ASCII. |
 
-The landing page and `/metrics` are dynamic routes and share the DoH listener admission controls: host validation, ACL, per-IP rate limiting, and the concurrency semaphore. The stylesheet is served with an ETag and `Cache-Control: public, max-age=300`; matching `If-None-Match` requests receive `304`.
+When `root` is omitted, `/` serves the embedded landing page and `/assets/landing.css` the embedded stylesheet. When `root` is set, no embedded content is injected: `/` and `/index.html` render the root `index.html` if present (otherwise 404), a directory path serves its `index.html`, and any other path serves the matching file or 404. There is no directory listing. Only `GET` and `HEAD` are served; other methods return 405.
+
+The tree is loaded into memory at startup and on reload. Loading fails for a missing or non-directory root, a file over 10 MiB, a tree over 64 MiB or 10,000 files, a non-regular file, a symlink resolving outside the root, or a non-UTF-8 root `index.html`. Dotfiles and dot-directories such as `.well-known` are included. The reserved routes `/dns-query`, `/healthz`, `/readyz`, and `/metrics` take precedence over files with the same names.
+
+The root `index.html` is rendered per request and may use `{{name}}` or `{{ name }}` placeholders for `hostname`, `udp`, `tcp`, `dot`, `doh`, `total`, `blocked`, `cache_hits`, `cache_misses`, `cache_hit_rate`, `acl_denied`, `rate_limited`, `overloaded`, and `servfail`. Unknown placeholders pass through literally. It is served with `Cache-Control: no-store`. All other files are served verbatim with an ETag and `Cache-Control: public, max-age=300`; matching `If-None-Match` requests receive `304`.
+
+Webroot paths and `/metrics` share the DoH listener admission controls: host validation, ACL, per-IP rate limiting, and the concurrency semaphore.
 
 ## Server limits
 
@@ -146,7 +155,7 @@ The landing page and `/metrics` are dynamic routes and share the DoH listener ad
 
 A single request deadline covers DoH body collection and resolution. TLS handshake timeouts are fixed separately at 10 seconds and do not consume the query budget.
 
-Served counters count admitted queries whose DNS response was handed to the transport. ACL denials, rate-limit rejects, and overloads increment their own counters and are not counted as served on any transport. Health checks, landing page requests, and metrics requests are statistics reads and never count as served DNS queries.
+Served counters count admitted queries whose DNS response was handed to the transport. ACL denials, rate-limit rejects, and overloads increment their own counters and are not counted as served on any transport. Health checks, webroot requests, and metrics requests are statistics reads and never count as served DNS queries.
 
 ## Hot reload
 
@@ -166,9 +175,9 @@ Reloads are transactional: the new configuration and replacement components are 
 | `[recursor]`, `[dnssec]`, root hints, trust anchor | Hot. A new recursor is built and swapped, clearing Hickory caches. `recursor.upstream_limits` only reconfigures pacing in place and does not rebuild. |
 | `[cache]` | Hot. A new cache instance replaces the old one and saved entries are discarded unless the full resolver policy is unchanged. |
 | `[blocklist]` | Hot. RPZ files reload and swap into each listener. |
-| `[landing_page]` | Hot. Files re-read when a DoH listener exists, and watched for changes. |
+| `[web]` | Hot. The root tree is reloaded when a DoH listener exists, and the tree is watched recursively for changes. |
 | `max_udp_payload`, `max_doh_body`, `max_doh_uri`, timeouts | Hot. Read from the current snapshot. |
 | Listener address, protocol, name, or DSCP changes | Restart required. A warning is logged and the running listener is unchanged. |
 | Listener additions or removals | Restart required. A warning is logged. |
 
-Certificate files, root hints, trust anchors, RPZ files, and landing page files are watched. TLS handshake state for connections already in progress is preserved until they finish.
+Certificate files, root hints, trust anchors, RPZ files, and the webroot tree are watched. TLS handshake state for connections already in progress is preserved until they finish.

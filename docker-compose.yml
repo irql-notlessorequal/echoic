@@ -20,4 +20,5 @@ services:
     volumes:
       - ./deploy/echoic.container.toml.example:/etc/echoic/echoic.container.toml:ro
       - ./tls:/etc/echoic/tls:ro
+      # - ./webroot:/etc/echoic/webroot:ro
     stop_signal: SIGTERM

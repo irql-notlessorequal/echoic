@@ -17,7 +17,7 @@ Supporting features like...
 - QNAME minimization
 - Per-listener and upstream DSCP marking
 - RPZ-based blocklists
-- A customizable landing page for DoH
+- An optional webroot served on the DoH listener
 - Prometheus metrics (and Generic Metrics API)
 
 ## Should I use this?

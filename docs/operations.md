@@ -52,7 +52,7 @@ Zero-TTL responses are excluded from caching. Stale answers have zero TTLs and c
 
 `echoic --check-config --check-files --config /etc/echoic/echoic.toml` also loads TLS certificates and keys, root hints, trust anchors used by validation, and RPZ files. `--check-config` alone validates the configuration without requiring those files.
 
-Custom landing HTML and CSS files reload automatically when changed. Listener address and protocol changes continue to require a restart. Reload and shutdown signal handlers are installed before listeners start accepting connections.
+Webroot files reload automatically when changed anywhere under `web.root`; an invalid tree keeps the previous snapshot. A root under `/etc/echoic/` is readable by the supplied systemd unit; roots elsewhere need a matching `ReadOnlyPaths=` entry. Listener address and protocol changes continue to require a restart. Reload and shutdown signal handlers are installed before listeners start accepting connections.
 
 ## TLS policy
 
@@ -66,7 +66,7 @@ DoH listeners expose Prometheus text metrics at `/metrics`, using the listener's
 
 ## Rust API compatibility
 
-The `RecursiveResolver` trait and listener startup signatures are unchanged. `CachedRecursiveResolver::new` captures the cache present at construction; create a replacement resolver to adopt a replacement cache. `ListenerRuntime.dot_max_connections` provides the shared connection limit for TCP and DoT. `Cli` adds `check_files`; callers constructing it with struct literals must supply that field. `Config` adds `security`, and `TlsState::load`, `TlsState::load_with_alpn`, and `load_server_config` take `&SecurityConfig`; callers using complete struct literals or calling those functions must supply the new argument. Echoic exposes no stable C ABI.
+The `RecursiveResolver` trait and listener startup signatures are unchanged. `CachedRecursiveResolver::new` captures the cache present at construction; create a replacement resolver to adopt a replacement cache. `ListenerRuntime.dot_max_connections` provides the shared connection limit for TCP and DoT. `Cli` adds `check_files`; callers constructing it with struct literals must supply that field. `Config` adds `security`, and `TlsState::load`, `TlsState::load_with_alpn`, and `load_server_config` take `&SecurityConfig`; callers using complete struct literals or calling those functions must supply the new argument. `Config` replaces `landing_page` (`LandingPageConfig` with `html`/`css`) with `web` (`WebConfig` with `root` and `content_security_policy`), and `DohListenerParams`/`DohRuntimeState` replace `landing_html`/`landing_css` with `web` and `content_security_policy`; callers using complete struct literals must supply the new fields. Echoic exposes no stable C ABI.
 
 ## Upstream pacing
 
