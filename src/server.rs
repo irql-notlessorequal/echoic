@@ -671,11 +671,13 @@ async fn reload_once(
 
     let new_paths = watched_paths(&new_config, config_path);
     let new_recursive = recursive_roots(&new_config);
-    let (new_watcher, new_watched) = if *ctx.watched_paths.lock().unwrap() == new_paths {
-        (None, new_paths.clone())
-    } else {
+    let rebuild_watcher =
+        *ctx.watched_paths.lock().unwrap() != new_paths || !new_recursive.is_empty();
+    let (new_watcher, new_watched) = if rebuild_watcher {
         let (watcher, watched) = build_watcher(&new_paths, &new_recursive, tx)?;
         (Some(watcher), watched)
+    } else {
+        (None, new_paths.clone())
     };
 
     let (updates, mut listener_changes) = {

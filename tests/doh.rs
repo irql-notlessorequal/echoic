@@ -695,6 +695,46 @@ async fn web_root_files_reload_without_a_signal() {
     stop(child);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn web_root_replaced_directory_still_reloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let version_one = directory.path().join("version-one");
+    let version_two = directory.path().join("version-two");
+    std::fs::create_dir_all(&version_one).unwrap();
+    std::fs::create_dir_all(&version_two).unwrap();
+    std::fs::write(version_one.join("index.html"), "version one").unwrap();
+    std::fs::write(version_two.join("index.html"), "version two").unwrap();
+    let current = directory.path().join("current");
+    std::os::unix::fs::symlink(&version_one, &current).unwrap();
+    let (child, port) = start_server_with_listener(
+        &format!("[web]\nroot = '{}'", current.display()),
+        TEST_DOH_LIMITS,
+    );
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{port}/");
+    assert_eq!(
+        client.get(&url).send().await.unwrap().text().await.unwrap(),
+        "version one"
+    );
+
+    let replacement = directory.path().join("current-next");
+    std::os::unix::fs::symlink(&version_two, &replacement).unwrap();
+    std::fs::rename(&replacement, &current).unwrap();
+    wait_for_body(&client, &url, "version two").await;
+
+    std::fs::write(version_two.join("index.html"), "version three").unwrap();
+    wait_for_body(&client, &url, "version three").await;
+    stop(child);
+}
+
 #[tokio::test]
 async fn doh_rate_limits_return_429_before_reading_a_post_body_and_allow_recovery() {
     let (child, port) = start_server_with_listener(
