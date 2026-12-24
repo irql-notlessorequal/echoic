@@ -45,7 +45,7 @@ const DEFAULT_MAX_DOH_BODY: usize = 65_535;
 const DEFAULT_MAX_DOH_URI: usize = 8_192;
 const MAX_DOH_URI_LIMIT: usize = 65_536;
 const MAX_CONFIG_DURATION: Duration = Duration::from_secs(86_400);
-const MAX_LANDING_PAGE_BYTES: usize = 1_048_576;
+pub const DEFAULT_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'self'";
 const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
 const DEFAULT_MAX_INFLIGHT_QUERIES: usize = 2_048;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,7 +92,7 @@ pub struct Config {
     #[serde(default)]
     pub cache: CacheConfig,
     #[serde(default)]
-    pub landing_page: LandingPageConfig,
+    pub web: WebConfig,
     #[serde(default)]
     pub security: SecurityConfig,
 }
@@ -144,10 +144,7 @@ impl Config {
         for path in &mut self.blocklist.rpz_paths {
             *path = resolve_path(base, path);
         }
-        if let Some(path) = &mut self.landing_page.html {
-            *path = resolve_path(base, path);
-        }
-        if let Some(path) = &mut self.landing_page.css {
+        if let Some(path) = &mut self.web.root {
             *path = resolve_path(base, path);
         }
     }
@@ -169,7 +166,7 @@ impl Config {
         self.validate_server_limits(&mut errors);
         self.validate_blocklist(&mut errors);
         self.validate_cache(&mut errors);
-        self.validate_landing_page(&mut errors);
+        self.validate_web(&mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -493,32 +490,24 @@ impl Config {
             }
         }
     }
-    fn validate_landing_page(&self, errors: &mut Vec<String>) {
-        for (label, path) in [
-            ("html", &self.landing_page.html),
-            ("css", &self.landing_page.css),
-        ] {
-            if let Some(path) = path {
-                match LandingPageConfig::read_bounded(path) {
-                    Ok(contents) if contents.trim().is_empty() => {
-                        errors.push(format!("landing_page.{} must not be empty", label));
-                    }
-                    Ok(contents) if contents.len() > MAX_LANDING_PAGE_BYTES => {
-                        errors.push(format!(
-                            "landing_page.{} is larger than {} bytes",
-                            label, MAX_LANDING_PAGE_BYTES
-                        ));
-                    }
-                    Err(error) => {
-                        errors.push(format!(
-                            "landing_page.{} {}: {}",
-                            label,
-                            path.display(),
-                            error
-                        ));
-                    }
-                    Ok(_) => {}
-                }
+    fn validate_web(&self, errors: &mut Vec<String>) {
+        if let Some(root) = &self.web.root {
+            if root.as_os_str().is_empty() {
+                errors.push("web.root must not be empty".to_owned());
+            } else if let Err(error) = crate::web::WebSnapshot::load(root) {
+                errors.push(format!("web.root {}: {error:#}", root.display()));
+            }
+        }
+        if let Some(csp) = &self.web.content_security_policy {
+            if csp.trim().is_empty() {
+                errors.push("web.content_security_policy must not be empty".to_owned());
+            } else if !csp
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            {
+                errors.push(
+                    "web.content_security_policy must contain only printable ASCII".to_owned(),
+                );
             }
         }
     }
@@ -809,41 +798,18 @@ impl Default for EdnsConfig {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LandingPageConfig {
+pub struct WebConfig {
     #[serde(default)]
-    pub html: Option<PathBuf>,
+    pub root: Option<PathBuf>,
     #[serde(default)]
-    pub css: Option<PathBuf>,
+    pub content_security_policy: Option<String>,
 }
 
-impl LandingPageConfig {
-    pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
-        use std::io::Read as _;
-
-        let mut contents = String::new();
-        fs::File::open(path)?
-            .take(MAX_LANDING_PAGE_BYTES as u64 + 1)
-            .read_to_string(&mut contents)?;
-        Ok(contents)
-    }
-
-    fn read_optional(path: &Option<PathBuf>) -> Result<Option<String>, ConfigError> {
-        path.as_ref()
-            .map(|path| {
-                Self::read_bounded(path).map_err(|source| ConfigError::Read {
-                    path: path.clone(),
-                    source,
-                })
-            })
-            .transpose()
-    }
-
-    pub fn read_html(&self) -> Result<Option<String>, ConfigError> {
-        Self::read_optional(&self.html)
-    }
-
-    pub fn read_css(&self) -> Result<Option<String>, ConfigError> {
-        Self::read_optional(&self.css)
+impl WebConfig {
+    pub fn content_security_policy(&self) -> String {
+        self.content_security_policy
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CONTENT_SECURITY_POLICY.to_owned())
     }
 }
 
@@ -1678,72 +1644,73 @@ hostname = "dns.example.com"
     }
 
     #[test]
-    fn accepts_landing_page_files() {
+    fn accepts_web_root() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let html_path = dir.path().join("landing.html");
-        let css_path = dir.path().join("landing.css");
-        fs::write(&html_path, "<html>{{hostname}}</html>").expect("write html");
-        fs::write(&css_path, "body {}").expect("write css");
+        let root = dir.path().join("webroot");
+        fs::create_dir(&root).expect("webroot");
+        fs::write(root.join("index.html"), "<html>{{hostname}}</html>").expect("write html");
+        fs::write(root.join("style.css"), "body {}").expect("write css");
 
-        let config = format!(
-            "{}\n[landing_page]\nhtml = \"{}\"\ncss = \"{}\"\n",
-            MINIMAL_CONFIG,
-            html_path.display(),
-            css_path.display()
+        let config = format!("{}\n[web]\nroot = \"{}\"\n", MINIMAL_CONFIG, root.display());
+        let parsed = Config::from_toml_str(&config).expect("web root should be valid");
+        assert_eq!(parsed.web.root, Some(root));
+        assert_eq!(
+            parsed.web.content_security_policy(),
+            DEFAULT_CONTENT_SECURITY_POLICY
         );
-        Config::from_toml_str(&config).expect("landing page files should be valid");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn bounded_landing_read_stops_at_the_limit_on_unbounded_files() {
-        let contents =
-            LandingPageConfig::read_bounded(Path::new("/dev/zero")).expect("bounded read finishes");
-        assert_eq!(contents.len(), MAX_LANDING_PAGE_BYTES + 1);
     }
 
     #[test]
-    fn rejects_empty_landing_page_file() {
+    fn web_root_resolves_against_config_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let html_path = dir.path().join("landing.html");
-        fs::write(&html_path, "   ").expect("write html");
-
-        let config = format!(
-            "{}\n[landing_page]\nhtml = \"{}\"\n",
-            MINIMAL_CONFIG,
-            html_path.display()
-        );
-        let error = Config::from_toml_str(&config).expect_err("empty file should be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("landing_page.html must not be empty")
-        );
+        let root = dir.path().join("webroot");
+        fs::create_dir(&root).expect("webroot");
+        let config_path = dir.path().join("echoic.toml");
+        fs::write(
+            &config_path,
+            format!("[web]\nroot = 'webroot'\n{MINIMAL_CONFIG}"),
+        )
+        .expect("write config");
+        let parsed = Config::load(&config_path).expect("config should load");
+        assert_eq!(parsed.web.root, Some(root));
     }
 
     #[test]
-    fn rejects_missing_landing_page_file() {
+    fn rejects_missing_web_root() {
         let config = format!(
-            "{}\n[landing_page]\nhtml = \"/definitely/missing/landing.html\"\n",
+            "{}\n[web]\nroot = \"/definitely/missing/webroot\"\n",
             MINIMAL_CONFIG
         );
-        let error = Config::from_toml_str(&config).expect_err("missing file should be rejected");
-        assert!(error.to_string().contains("landing_page.html"));
+        let error = Config::from_toml_str(&config).expect_err("missing root should be rejected");
+        assert!(error.to_string().contains("web.root"), "{error}");
     }
 
     #[test]
-    fn rejects_non_utf8_landing_page_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let html_path = dir.path().join("landing.html");
-        fs::write(&html_path, [0xff_u8]).expect("write html");
+    fn rejects_invalid_content_security_policy() {
+        for policy in ["", "   ", r"default-src 'none'\nscript-src 'self'"] {
+            let config = format!(
+                "{}\n[web]\ncontent_security_policy = \"{}\"\n",
+                MINIMAL_CONFIG, policy
+            );
+            let error =
+                Config::from_toml_str(&config).expect_err("invalid policy should be rejected");
+            assert!(
+                error.to_string().contains("web.content_security_policy"),
+                "{error}"
+            );
+        }
+    }
 
+    #[test]
+    fn rejects_removed_landing_page_keys() {
         let config = format!(
-            "{}\n[landing_page]\nhtml = \"{}\"\n",
-            MINIMAL_CONFIG,
-            html_path.display()
+            "{}\n[landing_page]\nhtml = \"landing.html\"\n",
+            MINIMAL_CONFIG
         );
-        let error = Config::from_toml_str(&config).expect_err("invalid UTF-8 should be rejected");
-        assert!(error.to_string().contains("landing_page.html"));
+        assert!(matches!(
+            Config::from_toml_str(&config),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]

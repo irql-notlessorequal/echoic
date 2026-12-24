@@ -105,9 +105,9 @@ shutdown_grace = "10s"
 # rpz_paths = ["/etc/echoic/block.rpz"]
 # rpz_origin = "rpz.local."
 
-[landing_page]
-# html = "/etc/echoic/landing.html"
-# css = "/etc/echoic/landing.css"
+[web]
+# root = "/etc/echoic/webroot"
+# content_security_policy = "default-src 'none'; style-src 'self'"
 
 # Optional upstream pacing; rates count DNS messages across all listeners.
 # [recursor.upstream_limits]

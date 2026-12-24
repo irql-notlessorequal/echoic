@@ -26,7 +26,7 @@ use axum::extract::{ConnectInfo, Query, Request as HttpRequest, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
 use base64::alphabet;
@@ -48,14 +48,13 @@ use crate::net::{HANDSHAKE_TIMEOUT, apply_dscp, normalize_ip};
 use crate::query::{AdmissionError, QueryService};
 use crate::rate_limit::RateKey;
 use crate::tls::TlsState;
+use crate::web::{WebSnapshot, content_etag};
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
 const HTTP_HEADER_OVERHEAD: usize = 8192;
 const MIN_HTTP_BUF_SIZE: usize = 8192;
-const CSS_CACHE_CONTROL: &str = "public, max-age=300";
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const STATIC_CACHE_CONTROL: &str = "public, max-age=300";
 
 #[derive(Clone)]
 pub struct DohRuntimeState {
@@ -66,26 +65,18 @@ pub struct DohRuntimeState {
     pub max_doh_uri: usize,
     pub tcp_notsent_lowat: u32,
     pub concurrency: Arc<Semaphore>,
-    pub landing_html: Option<String>,
-    pub landing_css: axum::body::Bytes,
-    pub landing_css_etag: String,
+    pub web: Option<Arc<WebSnapshot>>,
+    pub content_security_policy: String,
 }
 
-pub(crate) fn landing_css_state(css: Option<String>) -> (axum::body::Bytes, String) {
-    let bytes = axum::body::Bytes::from(
-        css.unwrap_or_else(|| include_str!("../assets/landing.css").to_owned()),
-    );
-    let etag = css_etag(&bytes);
-    (bytes, etag)
-}
-
-fn css_etag(bytes: &[u8]) -> String {
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    format!("\"{:x}-{:x}\"", bytes.len(), hash)
+fn embedded_css() -> &'static (axum::body::Bytes, String) {
+    static CSS: std::sync::OnceLock<(axum::body::Bytes, String)> = std::sync::OnceLock::new();
+    CSS.get_or_init(|| {
+        let bytes =
+            axum::body::Bytes::from_static(include_str!("../assets/landing.css").as_bytes());
+        let etag = content_etag(&bytes);
+        (bytes, etag)
+    })
 }
 
 #[derive(Clone)]
@@ -138,8 +129,8 @@ pub struct DohListenerParams {
     pub max_doh_body: usize,
     pub max_doh_uri: usize,
     pub hostname: String,
-    pub landing_html: Option<String>,
-    pub landing_css: Option<String>,
+    pub web: Option<Arc<WebSnapshot>>,
+    pub content_security_policy: String,
     pub ready: Arc<AtomicBool>,
 }
 
@@ -154,8 +145,8 @@ pub async fn start_doh_listener(
         max_doh_body,
         max_doh_uri,
         hostname,
-        landing_html,
-        landing_css,
+        web,
+        content_security_policy,
         ready,
     } = params;
     let max_connections = listener
@@ -166,7 +157,6 @@ pub async fn start_doh_listener(
 
     let query_state = service.state();
     let service = Arc::new(service);
-    let (landing_css, landing_css_etag) = landing_css_state(landing_css);
     let doh_runtime = Arc::new(ArcSwap::from_pointee(DohRuntimeState {
         hostname: hostname.clone(),
         port: listener.address.port(),
@@ -175,9 +165,8 @@ pub async fn start_doh_listener(
         max_doh_uri,
         tcp_notsent_lowat: listener.tcp_notsent_lowat(),
         concurrency: Arc::new(Semaphore::new(max_concurrent_requests)),
-        landing_html: landing_html.clone(),
-        landing_css,
-        landing_css_etag,
+        web,
+        content_security_policy,
     }));
 
     let socket = tokio::net::TcpListener::bind(listener.address)
@@ -215,14 +204,19 @@ pub async fn start_doh_listener(
 
     let app = Router::new()
         .route("/dns-query", get(dns_query).post(dns_query))
-        .route("/", get(landing))
-        .route("/assets/landing.css", get(landing_stylesheet))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .fallback(web_fallback)
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, doh_guard))
-        .layer(axum::middleware::from_fn(security_headers));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            doh_guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            security_headers,
+        ));
 
     let token = CancellationToken::new();
     let task_token = token.clone();
@@ -431,10 +425,7 @@ async fn doh_guard(
         state.service.stats().record_acl_denied();
         return StatusCode::FORBIDDEN.into_response();
     }
-    let _static_permit = if matches!(
-        request.uri().path(),
-        "/" | "/assets/landing.css" | "/metrics"
-    ) {
+    let _static_permit = if !matches!(request.uri().path(), "/dns-query" | "/healthz" | "/readyz") {
         if let Err(until) = query_state.rate_limiter.check_key(&RateKey::from(source)) {
             state.service.stats().record_rate_limited();
             return rate_limited_response(
@@ -602,16 +593,9 @@ async fn dns_query(
     response
 }
 
-async fn landing(State(state): State<DohState>) -> Response {
-    let runtime = state.runtime.load();
-
-    let snapshot = state.service.stats().snapshot();
-    let hostname = runtime.hostname.clone();
-    let html = if let Some(template) = &runtime.landing_html {
-        render_landing_template(template, &hostname, &snapshot)
-    } else {
-        format!(
-            r#"<!DOCTYPE html>
+fn embedded_landing_page(hostname: &str, snapshot: &crate::stats::StatsSnapshot) -> String {
+    format!(
+        r#"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -643,41 +627,165 @@ async fn landing(State(state): State<DohState>) -> Response {
   </table>
 </body>
 </html>"#,
-            hostname = hostname,
-            udp = snapshot.udp,
-            tcp = snapshot.tcp,
-            dot = snapshot.dot,
-            doh = snapshot.doh,
-            total = snapshot.total,
-            blocked = snapshot.blocked,
-            cache_hit_rate = cache_hit_rate(&snapshot),
-        )
-    };
-    Html(html).into_response()
+        hostname = hostname,
+        udp = snapshot.udp,
+        tcp = snapshot.tcp,
+        dot = snapshot.dot,
+        doh = snapshot.doh,
+        total = snapshot.total,
+        blocked = snapshot.blocked,
+        cache_hit_rate = cache_hit_rate(snapshot),
+    )
 }
 
-async fn landing_stylesheet(State(state): State<DohState>, headers: HeaderMap) -> Response {
+async fn web_fallback(
+    State(state): State<DohState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        response.headers_mut().insert(
+            axum::http::header::ALLOW,
+            HeaderValue::from_static("GET, HEAD"),
+        );
+        return response;
+    }
+    let Some(segments) = normalize_segments(uri.path()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let runtime = state.runtime.load();
-    let etag = HeaderValue::from_str(&runtime.landing_css_etag).expect("static etag value");
+    let head = method == Method::HEAD;
+    match &runtime.web {
+        None => {
+            if segments.is_empty() {
+                let snapshot = state.service.stats().snapshot();
+                html_response(embedded_landing_page(&runtime.hostname, &snapshot), head)
+            } else if segments == ["assets", "landing.css"] {
+                let (bytes, etag) = embedded_css();
+                static_response(bytes, etag, "text/css; charset=utf-8", &headers, head)
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+        Some(web) => {
+            if segments.is_empty() || segments == ["index.html"] {
+                match web.index_html() {
+                    Some(template) => {
+                        let snapshot = state.service.stats().snapshot();
+                        let html = render_index_template(template, &runtime.hostname, &snapshot);
+                        html_response(html, head)
+                    }
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            } else if let Some(file) = web.get(&segments.join("/")) {
+                static_response(&file.bytes, &file.etag, file.content_type, &headers, head)
+            } else {
+                let mut index_path = segments.join("/");
+                index_path.push_str("/index.html");
+                match web.get(&index_path) {
+                    Some(file) => {
+                        static_response(&file.bytes, &file.etag, file.content_type, &headers, head)
+                    }
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }
+}
+
+fn html_response(html: String, head: bool) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header(axum::http::header::CONTENT_LENGTH, html.len().to_string())
+        .body(axum::body::Body::from(if head {
+            String::new()
+        } else {
+            html
+        }))
+        .unwrap()
+}
+
+fn static_response(
+    bytes: &axum::body::Bytes,
+    etag: &str,
+    content_type: &str,
+    headers: &HeaderMap,
+    head: bool,
+) -> Response {
+    let etag_value = HeaderValue::from_str(etag).expect("static etag value");
     if headers
         .get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case(etag.to_str().unwrap_or_default()))
+        .is_some_and(|value| value.eq_ignore_ascii_case(etag))
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(ETAG, etag)
-            .header(CACHE_CONTROL, CSS_CACHE_CONTROL)
+            .header(ETAG, etag_value)
+            .header(CACHE_CONTROL, STATIC_CACHE_CONTROL)
             .body(axum::body::Body::empty())
             .unwrap();
     }
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/css; charset=utf-8")
-        .header(ETAG, etag)
-        .header(CACHE_CONTROL, CSS_CACHE_CONTROL)
-        .body(axum::body::Body::from(runtime.landing_css.clone()))
+        .header(CONTENT_TYPE, content_type)
+        .header(ETAG, etag_value)
+        .header(CACHE_CONTROL, STATIC_CACHE_CONTROL)
+        .header(axum::http::header::CONTENT_LENGTH, bytes.len().to_string())
+        .body(axum::body::Body::from(if head {
+            axum::body::Bytes::new()
+        } else {
+            bytes.clone()
+        }))
         .unwrap()
+}
+
+fn normalize_segments(path: &str) -> Option<Vec<String>> {
+    let decoded = percent_decode(path)?;
+    if decoded.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in decoded.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains('\\') {
+            return None;
+        }
+        segments.push(segment.to_owned());
+    }
+    Some(segments)
+}
+
+fn percent_decode(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn cache_hit_rate(snapshot: &crate::stats::StatsSnapshot) -> String {
@@ -692,7 +800,7 @@ fn cache_hit_rate(snapshot: &crate::stats::StatsSnapshot) -> String {
     }
 }
 
-fn render_landing_template(
+fn render_index_template(
     template: &str,
     hostname: &str,
     snapshot: &crate::stats::StatsSnapshot,
@@ -779,24 +887,26 @@ async fn readyz(State(state): State<DohState>) -> Response {
 }
 
 async fn security_headers(
+    State(state): State<DohState>,
     request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    let csp = state.runtime.load().content_security_policy.clone();
     let mut response = next.run(request).await;
-    add_security_headers(&mut response);
+    add_security_headers(&mut response, &csp);
     response
 }
 
-fn add_security_headers(response: &mut Response) {
+fn add_security_headers(response: &mut Response, content_security_policy: &str) {
     let headers = response.headers_mut();
     headers
         .entry("strict-transport-security")
         .or_insert(HeaderValue::from_static("max-age=31536000"));
-    headers
-        .entry("content-security-policy")
-        .or_insert(HeaderValue::from_static(
-            "default-src 'none'; style-src 'self'",
-        ));
+    headers.entry("content-security-policy").or_insert_with(|| {
+        HeaderValue::from_str(content_security_policy).unwrap_or_else(|_| {
+            HeaderValue::from_static(crate::config::DEFAULT_CONTENT_SECURITY_POLICY)
+        })
+    });
     headers
         .entry("referrer-policy")
         .or_insert(HeaderValue::from_static("no-referrer"));
@@ -1067,7 +1177,7 @@ mod tests {
         let stats = Stats::default();
         stats.record(Protocol::Udp);
         let snapshot = stats.snapshot();
-        let rendered = render_landing_template(
+        let rendered = render_index_template(
             "{{hostname}} {{  udp  }} {{cache_hit_rate}} {{blocked}} {{unknown}}",
             "example.com",
             &snapshot,

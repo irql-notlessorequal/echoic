@@ -211,7 +211,7 @@ async fn doh_http_endpoints() {
     let (code, _) = run(&[&format!("{}/readyz", base), "-H", "Host: localhost"]);
     assert_eq!(code, 200);
 
-    // landing
+    // webroot fallback
     let mut cmd = Command::new("curl");
     cmd.arg("-sk")
         .arg("--resolve")
@@ -265,7 +265,7 @@ async fn doh_http_endpoints() {
     stop(child);
 }
 
-fn start_server_with_landing(html: &str, css: &str) -> (Child, u16) {
+fn start_server_with_web_root(html: &str, css: &str) -> (Child, u16) {
     let dir = tempfile::tempdir().expect("tempdir");
     let cert = generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
     let cert_path = dir.path().join("cert.pem");
@@ -273,10 +273,22 @@ fn start_server_with_landing(html: &str, css: &str) -> (Child, u16) {
     std::fs::write(&cert_path, cert.cert.pem()).expect("write cert");
     std::fs::write(&key_path, cert.key_pair.serialize_pem()).expect("write key");
 
-    let html_path = dir.path().join("landing.html");
-    let css_path = dir.path().join("landing.css");
-    std::fs::write(&html_path, html).expect("write html");
-    std::fs::write(&css_path, css).expect("write css");
+    let root = dir.path().join("webroot");
+    std::fs::create_dir_all(root.join("assets")).expect("webroot assets");
+    std::fs::create_dir_all(root.join(".well-known")).expect("webroot well-known");
+    std::fs::create_dir_all(root.join("docs")).expect("webroot docs");
+    std::fs::write(root.join("index.html"), html).expect("write html");
+    std::fs::write(root.join("assets/landing.css"), css).expect("write css");
+    std::fs::write(
+        root.join(".well-known/security.txt"),
+        "Contact: admin@example.com",
+    )
+    .expect("write security");
+    std::fs::write(
+        root.join("docs/index.html"),
+        "<html><body>docs</body></html>",
+    )
+    .expect("write docs");
 
     let config_path = dir.path().join("echoic.toml");
     std::fs::write(
@@ -308,14 +320,12 @@ max_doh_uri = 1024
 query_timeout = "5s"
 idle_timeout = "5s"
 
-[landing_page]
-html = "{}"
-css = "{}"
+[web]
+root = "{}"
 "#,
             cert_path.display(),
             key_path.display(),
-            html_path.display(),
-            css_path.display()
+            root.display()
         ),
     )
     .expect("write config");
@@ -367,8 +377,8 @@ css = "{}"
 }
 
 #[tokio::test]
-async fn custom_landing_page() {
-    let (child, port) = start_server_with_landing(
+async fn custom_web_root() {
+    let (child, port) = start_server_with_web_root(
         "<!DOCTYPE html><html><body><h1>{{ hostname }}</h1><p>{{cache_hit_rate}}</p></body></html>",
         "body { color: rgb(1,2,3); }",
     );
@@ -395,15 +405,57 @@ async fn custom_landing_page() {
     let css = String::from_utf8_lossy(&output.stdout);
     assert!(css.contains("rgb(1,2,3)"), "css: {}", css);
 
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+        .build()
+        .unwrap();
+    let security = client
+        .get(format!("{base}/.well-known/security.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(security.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        security.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(security.text().await.unwrap(), "Contact: admin@example.com");
+    for suffix in ["/docs", "/docs/"] {
+        let docs = client.get(format!("{base}{suffix}")).send().await.unwrap();
+        assert_eq!(docs.status(), reqwest::StatusCode::OK, "{suffix}");
+        assert_eq!(docs.text().await.unwrap(), "<html><body>docs</body></html>");
+    }
+    let missing = client
+        .get(format!("{base}/missing.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    let head = client
+        .head(format!("{base}/assets/landing.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head.headers()["content-length"],
+        "body { color: rgb(1,2,3); }".len().to_string()
+    );
+    assert_eq!(head.text().await.unwrap(), "");
+
     stop(child);
 }
 
 #[tokio::test]
-async fn landing_page_rejects_bad_host() {
+async fn web_root_rejects_bad_host() {
     let (child, port) = start_server();
     let base = format!("https://localhost:{}", port);
 
-    for path in ["/", "/assets/landing.css"] {
+    for path in ["/", "/assets/landing.css", "/.well-known/security.txt"] {
         let mut cmd = Command::new("curl");
         cmd.arg("-sk")
             .arg("-o")
@@ -575,13 +627,30 @@ async fn metrics_exposes_counters_and_available_capacity() {
     stop(child);
 }
 
+async fn wait_for_body(client: &reqwest::Client, url: &str, expected: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        if body == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {expected:?} at {url}, last body {body:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
-async fn landing_files_reload_without_a_signal() {
+async fn web_root_files_reload_without_a_signal() {
     let directory = tempfile::tempdir().unwrap();
-    let html = directory.path().join("landing.html");
+    let root = directory.path().join("webroot");
+    std::fs::create_dir(&root).unwrap();
+    let html = root.join("index.html");
     std::fs::write(&html, "initial landing").unwrap();
     let (child, port) = start_server_with_listener(
-        &format!("[landing_page]\nhtml = '{}'", html.display()),
+        &format!("[web]\nroot = '{}'", root.display()),
         TEST_DOH_LIMITS,
     );
     let client = reqwest::Client::builder()
@@ -593,18 +662,33 @@ async fn landing_files_reload_without_a_signal() {
         .build()
         .unwrap();
     let url = format!("https://localhost:{port}/");
-    let initial = client.get(&url).send().await.unwrap().text().await.unwrap();
-    assert_eq!(initial, "initial landing");
+    assert_eq!(
+        client.get(&url).send().await.unwrap().text().await.unwrap(),
+        "initial landing"
+    );
     std::fs::write(&html, "updated landing").unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    wait_for_body(&client, &url, "updated landing").await;
+
+    let well_known = root.join(".well-known");
+    std::fs::create_dir(&well_known).unwrap();
+    std::fs::write(well_known.join("security.txt"), "new policy").unwrap();
+    wait_for_body(
+        &client,
+        &format!("https://localhost:{port}/.well-known/security.txt"),
+        "new policy",
+    )
+    .await;
+
+    std::fs::remove_file(&html).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let body = client.get(&url).send().await.unwrap().text().await.unwrap();
-        if body == "updated landing" {
+        let status = client.get(&url).send().await.unwrap().status();
+        if status == reqwest::StatusCode::NOT_FOUND {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "landing file failed to reload"
+            "deleted index still served"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -776,8 +860,8 @@ limits = { max_connections = 8, max_concurrent_requests = 8 }
             max_doh_body: 65_535,
             max_doh_uri: 8_192,
             hostname: "localhost".to_string(),
-            landing_html: None,
-            landing_css: None,
+            web: None,
+            content_security_policy: echoic::config::DEFAULT_CONTENT_SECURITY_POLICY.to_owned(),
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         },
     )
@@ -956,7 +1040,7 @@ async fn head_request_returns_405_without_consuming_rate_budget() {
 }
 
 #[tokio::test]
-async fn landing_rate_limit_returns_429_after_burst() {
+async fn web_root_rate_limit_returns_429_after_burst() {
     let (child, port) = start_server_with_listener(
         "",
         "{ max_connections = 8, max_concurrent_requests = 8, qps = 1, burst = 1 }",
@@ -976,7 +1060,7 @@ async fn landing_rate_limit_returns_429_after_burst() {
             .arg("Host: localhost")
             .arg(format!("{base}/"))
             .output()
-            .expect("curl landing");
+            .expect("curl webroot");
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
     }
 

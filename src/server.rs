@@ -39,6 +39,7 @@ use crate::rpz::RpzPolicy;
 use crate::stats::Stats;
 use crate::tls::{TlsState, install_crypto_provider};
 use crate::upstream::UpstreamPacer;
+use crate::web::WebSnapshot;
 
 pub type ReloadHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
@@ -120,6 +121,25 @@ fn blocklist_config_equal(
     right: &crate::config::BlocklistConfig,
 ) -> bool {
     left.rpz_paths == right.rpz_paths && left.rpz_origin == right.rpz_origin
+}
+
+fn build_web_snapshot(config: &Config) -> anyhow::Result<Option<Arc<WebSnapshot>>> {
+    let has_doh = config
+        .listeners
+        .iter()
+        .any(|listener| listener.protocol == Protocol::Doh);
+    if !has_doh {
+        return Ok(None);
+    }
+    config
+        .web
+        .root
+        .as_deref()
+        .map(|root| {
+            WebSnapshot::load(root)
+                .with_context(|| format!("failed to load web root {}", root.display()))
+        })
+        .transpose()
 }
 
 fn tls_configs_equal(
@@ -234,6 +254,8 @@ pub async fn run_with_logging(
         config.blocklist.rpz_origin.as_deref(),
     )?;
 
+    let web_snapshot = build_web_snapshot(&config)?;
+
     let mut runtimes: Vec<ListenerRuntime> = Vec::new();
     for listener in &config.listeners {
         let service = QueryService::new(
@@ -296,14 +318,6 @@ pub async fn run_with_logging(
                 .effective(listener.protocol)
                 .max_concurrent_requests
                 .expect("DoH request limit") as usize;
-            let landing_html = config
-                .landing_page
-                .read_html()
-                .with_context(|| "failed to read landing page HTML")?;
-            let landing_css = config
-                .landing_page
-                .read_css()
-                .with_context(|| "failed to read landing page CSS")?;
             match start_doh_listener(
                 listener,
                 service,
@@ -313,8 +327,8 @@ pub async fn run_with_logging(
                     max_doh_body: config.server_limits.max_doh_body,
                     max_doh_uri: config.server_limits.max_doh_uri,
                     hostname: listener.hostname.clone().expect("validated hostname"),
-                    landing_html,
-                    landing_css,
+                    web: web_snapshot.clone(),
+                    content_security_policy: config.web.content_security_policy(),
                     ready: ready.clone(),
                 },
             )
@@ -385,8 +399,10 @@ pub async fn run_with_logging(
         .as_ref()
         .map(|path| watched_paths(&config, path))
         .unwrap_or_default();
+    let recursive_roots = recursive_roots(&config);
     let (watcher, watched_paths) = if config_path.is_some() {
-        let (watcher, watched) = build_watcher(&watched_paths, trigger_tx.clone())?;
+        let (watcher, watched) =
+            build_watcher(&watched_paths, &recursive_roots, trigger_tx.clone())?;
         (Some(watcher), watched)
     } else {
         (None, HashSet::new())
@@ -428,6 +444,7 @@ pub async fn run_with_logging(
         reload_context.clone(),
         watcher,
         watched_paths,
+        recursive_roots,
         trigger_tx.clone(),
         trigger_rx,
     ));
@@ -545,6 +562,7 @@ async fn reload_loop(
     ctx: Arc<ReloadContext>,
     mut watcher: Option<RecommendedWatcher>,
     mut watched: HashSet<PathBuf>,
+    mut recursive: HashSet<PathBuf>,
     tx: mpsc::UnboundedSender<ReloadTrigger>,
     mut rx: mpsc::UnboundedReceiver<ReloadTrigger>,
 ) {
@@ -561,7 +579,8 @@ async fn reload_loop(
         tokio::select! {
             Some(trigger) = rx.recv() => {
                 let watched_now = watched.clone();
-                if matches!(trigger, ReloadTrigger::File(ref event) if is_watched_event(event, &watched_now))
+                let recursive_now = recursive.clone();
+                if matches!(trigger, ReloadTrigger::File(ref event) if is_watched_event(event, &watched_now, &recursive_now))
                     || matches!(trigger, ReloadTrigger::Signal)
                 {
                     dirty = true;
@@ -571,11 +590,12 @@ async fn reload_loop(
                 dirty = false;
                 if watcher.is_some() {
                     match reload_once(&ctx, tx.clone()).await {
-                        Ok((new_watcher, new_watched)) => {
+                        Ok((new_watcher, new_watched, new_recursive)) => {
                             if new_watcher.is_some() {
                                 watcher = new_watcher;
                             }
                             watched = new_watched;
+                            recursive = new_recursive;
                         }
                         Err(error) => {
                             tracing::error!(error = %error, "reload failed");
@@ -590,7 +610,11 @@ async fn reload_loop(
 async fn reload_once(
     ctx: &ReloadContext,
     tx: mpsc::UnboundedSender<ReloadTrigger>,
-) -> anyhow::Result<(Option<RecommendedWatcher>, HashSet<PathBuf>)> {
+) -> anyhow::Result<(
+    Option<RecommendedWatcher>,
+    HashSet<PathBuf>,
+    HashSet<PathBuf>,
+)> {
     let config_path = ctx
         .config_path
         .as_ref()
@@ -648,30 +672,14 @@ async fn reload_once(
         )?
     };
 
-    let has_doh = new_config
-        .listeners
-        .iter()
-        .any(|listener| listener.protocol == Protocol::Doh);
-    let (landing_html, landing_css) = if has_doh {
-        (
-            new_config
-                .landing_page
-                .read_html()
-                .with_context(|| "failed to read landing page HTML")?,
-            new_config
-                .landing_page
-                .read_css()
-                .with_context(|| "failed to read landing page CSS")?,
-        )
-    } else {
-        (None, None)
-    };
+    let web_snapshot = build_web_snapshot(&new_config)?;
 
     let new_paths = watched_paths(&new_config, config_path);
+    let new_recursive = recursive_roots(&new_config);
     let (new_watcher, new_watched) = if *ctx.watched_paths.lock().unwrap() == new_paths {
         (None, new_paths.clone())
     } else {
-        let (watcher, watched) = build_watcher(&new_paths, tx)?;
+        let (watcher, watched) = build_watcher(&new_paths, &new_recursive, tx)?;
         (Some(watcher), watched)
     };
 
@@ -775,8 +783,6 @@ async fn reload_once(
                     .as_ref()
                     .map(|runtime| runtime.load_full().concurrency.clone())
                     .unwrap_or_else(|| Arc::new(Semaphore::new(max_concurrent_requests)));
-                let (landing_css, landing_css_etag) =
-                    crate::doh::landing_css_state(landing_css.clone());
                 Some(Arc::new(ArcSwap::from_pointee(DohRuntimeState {
                     hostname: new_listener.hostname.clone().unwrap_or_default(),
                     port: new_listener.address.port(),
@@ -785,9 +791,8 @@ async fn reload_once(
                     max_doh_uri: new_config.server_limits.max_doh_uri,
                     tcp_notsent_lowat: new_listener.tcp_notsent_lowat(),
                     concurrency,
-                    landing_html: landing_html.clone(),
-                    landing_css,
-                    landing_css_etag,
+                    web: web_snapshot.clone(),
+                    content_security_policy: new_config.web.content_security_policy(),
                 })))
             } else {
                 None
@@ -910,7 +915,7 @@ async fn reload_once(
     }
     *ctx.watched_paths.lock().unwrap() = new_watched.clone();
     tracing::info!("configuration reloaded");
-    Ok((new_watcher, new_watched))
+    Ok((new_watcher, new_watched, new_recursive))
 }
 
 fn select_rate_limiter(
@@ -1000,28 +1005,38 @@ fn watched_paths(config: &Config, config_path: &Path) -> HashSet<PathBuf> {
     for path in &config.blocklist.rpz_paths {
         paths.insert(path.clone());
     }
-    paths.extend(config.landing_page.html.iter().cloned());
-    paths.extend(config.landing_page.css.iter().cloned());
-    paths
-        .into_iter()
-        .map(|path| std::path::absolute(&path).unwrap_or(path))
+    paths.extend(config.web.root.iter().cloned());
+    paths.into_iter().map(|path| absolute_path(&path)).collect()
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn recursive_roots(config: &Config) -> HashSet<PathBuf> {
+    config
+        .web
+        .root
+        .iter()
+        .map(|path| absolute_path(path))
         .collect()
 }
 
 fn build_watcher(
     paths: &HashSet<PathBuf>,
+    recursive: &HashSet<PathBuf>,
     tx: mpsc::UnboundedSender<ReloadTrigger>,
 ) -> anyhow::Result<(RecommendedWatcher, HashSet<PathBuf>)> {
     let watched = paths.clone();
     let watched_for_callback = watched.clone();
+    let recursive_for_callback = recursive.clone();
     let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<Event>| {
             if let Ok(event) = result
                 && is_reload_event(&event)
-                && event
-                    .paths
-                    .iter()
-                    .any(|path| watched_for_callback.contains(path))
+                && event.paths.iter().any(|path| {
+                    is_watched_path(path, &watched_for_callback, &recursive_for_callback)
+                })
             {
                 let _ = tx.send(ReloadTrigger::File(event));
             }
@@ -1029,6 +1044,9 @@ fn build_watcher(
         NotifyConfig::default(),
     )?;
 
+    for root in recursive {
+        watcher.watch(root, RecursiveMode::Recursive)?;
+    }
     let mut parents = HashSet::new();
     for path in paths {
         let parent = path
@@ -1036,6 +1054,9 @@ fn build_watcher(
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        if recursive.iter().any(|root| parent.starts_with(root)) {
+            continue;
+        }
         parents.insert(parent);
     }
     for parent in parents {
@@ -1045,8 +1066,20 @@ fn build_watcher(
     Ok((watcher, watched))
 }
 
-fn is_watched_event(event: &Event, watched: &HashSet<PathBuf>) -> bool {
-    is_reload_event(event) && event.paths.iter().any(|path| watched.contains(path))
+fn is_watched_path(path: &Path, watched: &HashSet<PathBuf>, recursive: &HashSet<PathBuf>) -> bool {
+    watched.contains(path) || recursive.iter().any(|root| path.starts_with(root))
+}
+
+fn is_watched_event(
+    event: &Event,
+    watched: &HashSet<PathBuf>,
+    recursive: &HashSet<PathBuf>,
+) -> bool {
+    is_reload_event(event)
+        && event
+            .paths
+            .iter()
+            .any(|path| is_watched_path(path, watched, recursive))
 }
 
 fn is_reload_event(event: &Event) -> bool {
@@ -1171,17 +1204,28 @@ mod tests {
     }
 
     #[test]
-    fn landing_files_are_watched_as_absolute_paths() {
+    fn web_root_is_watched_as_absolute_path() {
         let mut config = Config::from_toml_str(
             "[[listeners]]\nname = 'test'\nprotocol = 'udp'\naddress = '127.0.0.1:0'",
         )
         .unwrap();
-        config.landing_page.html = Some("landing.html".into());
-        config.landing_page.css = Some("landing.css".into());
+        config.web.root = Some("webroot".into());
         let paths = watched_paths(&config, Path::new("echoic.toml"));
-        for path in ["echoic.toml", "landing.html", "landing.css"] {
+        for path in ["echoic.toml", "webroot"] {
             assert!(paths.contains(&std::path::absolute(path).unwrap()));
         }
+        let roots = recursive_roots(&config);
+        let root = std::path::absolute("webroot").unwrap();
+        assert!(is_watched_path(
+            &root.join(".well-known/security.txt"),
+            &paths,
+            &roots
+        ));
+        assert!(!is_watched_path(
+            &std::path::absolute("webroot-evil").unwrap().join("x.txt"),
+            &paths,
+            &roots
+        ));
     }
 
     #[tokio::test]
