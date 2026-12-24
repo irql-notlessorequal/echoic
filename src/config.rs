@@ -498,7 +498,7 @@ impl Config {
         if has_doh && let Some(root) = &self.web.root {
             if root.as_os_str().is_empty() {
                 errors.push("web.root must not be empty".to_owned());
-            } else if let Err(error) = crate::web::WebSnapshot::load(root) {
+            } else if let Err(error) = crate::web::WebSnapshot::validate(root) {
                 errors.push(format!("web.root {}: {error:#}", root.display()));
             }
         }

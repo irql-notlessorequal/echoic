@@ -68,12 +68,31 @@ pub(crate) fn content_etag(bytes: &[u8]) -> String {
     format!("\"{:x}-{:x}\"", bytes.len(), fnv1a(FNV_OFFSET_BASIS, bytes))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    Full,
+    Validate,
+}
+
 impl WebSnapshot {
     pub fn load(root: &Path) -> anyhow::Result<Arc<Self>> {
-        Self::load_with_limits(root, WebLimits::default())
+        Self::load_with_limits(root, WebLimits::default(), LoadMode::Full)
     }
 
-    fn load_with_limits(root: &Path, limits: WebLimits) -> anyhow::Result<Arc<Self>> {
+    pub fn validate(root: &Path) -> anyhow::Result<()> {
+        Self::validate_with_limits(root, WebLimits::default())
+    }
+
+    fn validate_with_limits(root: &Path, limits: WebLimits) -> anyhow::Result<()> {
+        Self::load_with_limits(root, limits, LoadMode::Validate)?;
+        Ok(())
+    }
+
+    fn load_with_limits(
+        root: &Path,
+        limits: WebLimits,
+        mode: LoadMode,
+    ) -> anyhow::Result<Arc<Self>> {
         let canonical_root = fs::canonicalize(root)
             .with_context(|| format!("web root {} is not accessible", root.display()))?;
         if !canonical_root.is_dir() {
@@ -81,6 +100,7 @@ impl WebSnapshot {
         }
         let mut state = LoadState {
             limits,
+            mode,
             canonical_root: canonical_root.clone(),
             files: HashMap::new(),
             index_html: None,
@@ -105,6 +125,7 @@ impl WebSnapshot {
 
 struct LoadState {
     limits: WebLimits,
+    mode: LoadMode,
     canonical_root: PathBuf,
     files: HashMap<String, WebFile>,
     index_html: Option<String>,
@@ -189,6 +210,16 @@ impl LoadState {
                 self.limits.max_file_bytes
             );
         }
+        if self.mode == LoadMode::Validate {
+            self.add_total(metadata.len() as usize)?;
+            if relative == "index.html" {
+                let bytes = read_bounded(path, self.limits.max_file_bytes)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                String::from_utf8(bytes)
+                    .map_err(|_| anyhow::anyhow!("web root index.html is not valid UTF-8"))?;
+            }
+            return Ok(());
+        }
         let bytes = read_bounded(path, self.limits.max_file_bytes)
             .with_context(|| format!("failed to read {}", path.display()))?;
         if bytes.len() > self.limits.max_file_bytes {
@@ -198,16 +229,7 @@ impl LoadState {
                 self.limits.max_file_bytes
             );
         }
-        self.total_bytes = self
-            .total_bytes
-            .checked_add(bytes.len())
-            .ok_or_else(|| anyhow::anyhow!("web root size overflow"))?;
-        if self.total_bytes > self.limits.max_total_bytes {
-            bail!(
-                "web root exceeds {} total bytes",
-                self.limits.max_total_bytes
-            );
-        }
+        self.add_total(bytes.len())?;
         if relative == "index.html" {
             let text = String::from_utf8(bytes)
                 .map_err(|_| anyhow::anyhow!("web root index.html is not valid UTF-8"))?;
@@ -221,6 +243,20 @@ impl LoadState {
                     content_type: content_type(relative),
                     etag,
                 },
+            );
+        }
+        Ok(())
+    }
+
+    fn add_total(&mut self, bytes: usize) -> anyhow::Result<()> {
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("web root size overflow"))?;
+        if self.total_bytes > self.limits.max_total_bytes {
+            bail!(
+                "web root exceeds {} total bytes",
+                self.limits.max_total_bytes
             );
         }
         Ok(())
@@ -325,12 +361,16 @@ mod tests {
     fn enforces_file_and_total_limits() {
         let oversized = tempfile::tempdir().unwrap();
         fs::write(oversized.path().join("big.txt"), "123456789").unwrap();
-        assert!(WebSnapshot::load_with_limits(oversized.path(), test_limits()).is_err());
+        assert!(
+            WebSnapshot::load_with_limits(oversized.path(), test_limits(), LoadMode::Full).is_err()
+        );
 
         let total = tempfile::tempdir().unwrap();
         fs::write(total.path().join("a.txt"), "123456").unwrap();
         fs::write(total.path().join("b.txt"), "1234567").unwrap();
-        assert!(WebSnapshot::load_with_limits(total.path(), test_limits()).is_err());
+        assert!(
+            WebSnapshot::load_with_limits(total.path(), test_limits(), LoadMode::Full).is_err()
+        );
     }
 
     #[test]
@@ -339,6 +379,21 @@ mod tests {
         fs::write(directory.path().join("robots.txt"), "x").unwrap();
         let snapshot = WebSnapshot::load(directory.path()).unwrap();
         assert!(snapshot.index_html().is_none());
+    }
+
+    #[test]
+    fn validate_mode_enforces_limits_without_loading() {
+        let oversized = tempfile::tempdir().unwrap();
+        fs::write(oversized.path().join("big.txt"), "123456789").unwrap();
+        assert!(WebSnapshot::validate_with_limits(oversized.path(), test_limits()).is_err());
+
+        let bad_index = tempfile::tempdir().unwrap();
+        fs::write(bad_index.path().join("index.html"), [0xff_u8]).unwrap();
+        assert!(WebSnapshot::validate_with_limits(bad_index.path(), test_limits()).is_err());
+
+        let valid = tempfile::tempdir().unwrap();
+        fs::write(valid.path().join("a.txt"), "ok").unwrap();
+        WebSnapshot::validate_with_limits(valid.path(), test_limits()).unwrap();
     }
 
     #[test]
