@@ -134,9 +134,10 @@ impl LoadState {
                 format!("{prefix}/{name}")
             };
             let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)
+            let file_type = entry
+                .file_type()
                 .with_context(|| format!("failed to inspect {}", path.display()))?;
-            let resolved = if metadata.file_type().is_symlink() {
+            let resolved = if file_type.is_symlink() {
                 let target = fs::canonicalize(&path)
                     .with_context(|| format!("failed to resolve {}", path.display()))?;
                 if !target.starts_with(&self.canonical_root) {
@@ -149,7 +150,9 @@ impl LoadState {
             } else {
                 path.clone()
             };
-            if resolved.is_dir() {
+            let metadata = fs::metadata(&resolved)
+                .with_context(|| format!("failed to inspect {}", path.display()))?;
+            if metadata.is_dir() {
                 if ancestors.contains(&resolved) {
                     bail!("web root contains a directory cycle at {}", relative);
                 }
@@ -157,8 +160,8 @@ impl LoadState {
                 let result = self.walk(&resolved, &relative, ancestors);
                 ancestors.pop();
                 result?;
-            } else if resolved.is_file() {
-                self.load_file(&resolved, &relative)?;
+            } else if metadata.is_file() {
+                self.load_file(&resolved, &relative, &metadata)?;
             } else {
                 bail!("web root entry {} is not a regular file", relative);
             }
@@ -166,13 +169,16 @@ impl LoadState {
         Ok(())
     }
 
-    fn load_file(&mut self, path: &Path, relative: &str) -> anyhow::Result<()> {
+    fn load_file(
+        &mut self,
+        path: &Path,
+        relative: &str,
+        metadata: &fs::Metadata,
+    ) -> anyhow::Result<()> {
         if self.file_count >= self.limits.max_files {
             bail!("web root exceeds {} files", self.limits.max_files);
         }
         self.file_count += 1;
-        let metadata =
-            fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
         if metadata.len() > self.limits.max_file_bytes as u64 {
             bail!(
                 "web root file {} exceeds {} bytes",
