@@ -491,7 +491,11 @@ impl Config {
         }
     }
     fn validate_web(&self, errors: &mut Vec<String>) {
-        if let Some(root) = &self.web.root {
+        let has_doh = self
+            .listeners
+            .iter()
+            .any(|listener| listener.protocol == Protocol::Doh);
+        if has_doh && let Some(root) = &self.web.root {
             if root.as_os_str().is_empty() {
                 errors.push("web.root must not be empty".to_owned());
             } else if let Err(error) = crate::web::WebSnapshot::load(root) {
@@ -1677,12 +1681,33 @@ hostname = "dns.example.com"
 
     #[test]
     fn rejects_missing_web_root() {
+        let config = r#"
+[[tls]]
+name = "public"
+cert = "cert.pem"
+key = "key.pem"
+
+[[listeners]]
+name = "doh"
+protocol = "doh"
+address = "127.0.0.1:8443"
+tls = "public"
+hostname = "dns.example.com"
+
+[web]
+root = "/definitely/missing/webroot"
+"#;
+        let error = Config::from_toml_str(config).expect_err("missing root should be rejected");
+        assert!(error.to_string().contains("web.root"), "{error}");
+    }
+
+    #[test]
+    fn web_root_is_not_loaded_without_a_doh_listener() {
         let config = format!(
             "{}\n[web]\nroot = \"/definitely/missing/webroot\"\n",
             MINIMAL_CONFIG
         );
-        let error = Config::from_toml_str(&config).expect_err("missing root should be rejected");
-        assert!(error.to_string().contains("web.root"), "{error}");
+        Config::from_toml_str(&config).expect("root should be ignored without a DoH listener");
     }
 
     #[test]
