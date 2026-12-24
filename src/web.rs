@@ -24,7 +24,7 @@ pub const MAX_WEB_FILES: usize = 10_000;
 pub const MAX_WEB_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_WEB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Clone)]
@@ -56,13 +56,16 @@ impl Default for WebLimits {
     }
 }
 
-pub(crate) fn content_etag(bytes: &[u8]) -> String {
-    let mut hash = FNV_OFFSET_BASIS;
+pub(crate) fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    format!("\"{:x}-{:x}\"", bytes.len(), hash)
+    hash
+}
+
+pub(crate) fn content_etag(bytes: &[u8]) -> String {
+    format!("\"{:x}-{:x}\"", bytes.len(), fnv1a(FNV_OFFSET_BASIS, bytes))
 }
 
 impl WebSnapshot {

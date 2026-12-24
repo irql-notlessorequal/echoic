@@ -46,8 +46,6 @@ pub type ReloadHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_su
 const LISTENER_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
 const RATE_LIMITER_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-const FINGERPRINT_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
 const FINGERPRINT_BUFFER_CAPACITY: usize = 8192;
 
 #[derive(Debug)]
@@ -81,17 +79,14 @@ fn fingerprint_file(path: &Path) -> Option<u64> {
     use std::io::Read as _;
 
     let mut file = fs::File::open(path).ok()?;
-    let mut hash = FINGERPRINT_OFFSET_BASIS;
+    let mut hash = crate::web::FNV_OFFSET_BASIS;
     let mut buffer = [0_u8; FINGERPRINT_BUFFER_CAPACITY];
     loop {
         let read = file.read(&mut buffer).ok()?;
         if read == 0 {
             return Some(hash);
         }
-        for byte in &buffer[..read] {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(FINGERPRINT_PRIME);
-        }
+        hash = crate::web::fnv1a(hash, &buffer[..read]);
     }
 }
 
