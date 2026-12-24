@@ -172,7 +172,8 @@ impl LoadState {
                 self.limits.max_file_bytes
             );
         }
-        let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let bytes = read_bounded(path, self.limits.max_file_bytes)
+            .with_context(|| format!("failed to read {}", path.display()))?;
         if bytes.len() > self.limits.max_file_bytes {
             bail!(
                 "web root file {} exceeds {} bytes",
@@ -206,6 +207,16 @@ impl LoadState {
         );
         Ok(())
     }
+}
+
+fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn content_type(relative: &str) -> &'static str {
