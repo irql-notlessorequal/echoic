@@ -451,6 +451,129 @@ async fn custom_web_root() {
 }
 
 #[tokio::test]
+async fn web_root_serves_304_and_rejects_writes() {
+    let (child, port) = start_server_with_web_root(
+        "<html><body>index</body></html>",
+        "body { color: rgb(1,2,3); }",
+    );
+    let base = format!("https://localhost:{}", port);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+        .build()
+        .unwrap();
+
+    let css = client
+        .get(format!("{base}/assets/landing.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css.status(), reqwest::StatusCode::OK);
+    let etag = css.headers()["etag"].clone();
+    let conditional = client
+        .get(format!("{base}/assets/landing.css"))
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conditional.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert_eq!(conditional.text().await.unwrap(), "");
+
+    let posted = client
+        .post(format!("{base}/assets/landing.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert!(posted.headers()["allow"].to_str().unwrap().contains("HEAD"));
+
+    let directory = client.get(format!("{base}/assets/")).send().await.unwrap();
+    assert_eq!(directory.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let output = Command::new("curl")
+        .arg("-sk")
+        .arg("--path-as-is")
+        .arg("-o")
+        .arg("/dev/null")
+        .arg("-w")
+        .arg("%{http_code}")
+        .arg("--resolve")
+        .arg(format!("localhost:{}:127.0.0.1", port))
+        .arg("-H")
+        .arg("Host: localhost")
+        .arg(format!("{base}/%2e%2e%2findex.html"))
+        .output()
+        .expect("curl traversal");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "404");
+
+    stop(child);
+}
+
+#[tokio::test]
+async fn web_root_without_index_returns_404() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("webroot");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("file.txt"), "data").unwrap();
+    let (child, port) = start_server_with_listener(
+        &format!("[web]\nroot = '{}'", root.display()),
+        TEST_DOH_LIMITS,
+    );
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+        .build()
+        .unwrap();
+    let index = client
+        .get(format!("https://localhost:{port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index.status(), reqwest::StatusCode::NOT_FOUND);
+    let file = client
+        .get(format!("https://localhost:{port}/file.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), reqwest::StatusCode::OK);
+    assert_eq!(file.text().await.unwrap(), "data");
+    stop(child);
+}
+
+#[tokio::test]
+async fn custom_content_security_policy_is_served() {
+    let (child, port) = start_server_with_listener(
+        "[web]\ncontent_security_policy = \"default-src 'self'\"",
+        TEST_DOH_LIMITS,
+    );
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://localhost:{port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'self'"
+    );
+    stop(child);
+}
+
+#[tokio::test]
 async fn web_root_rejects_bad_host() {
     let (child, port) = start_server();
     let base = format!("https://localhost:{}", port);

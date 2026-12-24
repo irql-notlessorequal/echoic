@@ -1224,6 +1224,22 @@ mod tests {
     }
 
     #[test]
+    fn normalize_segments_decodes_and_rejects_traversal() {
+        let segments = |parts: &[&str]| Some(parts.iter().map(|part| part.to_string()).collect());
+        assert_eq!(normalize_segments("/"), segments(&[]));
+        assert_eq!(normalize_segments("/a/b.txt"), segments(&["a", "b.txt"]));
+        assert_eq!(normalize_segments("//a/./b/"), segments(&["a", "b"]));
+        assert_eq!(normalize_segments("/a%2fb"), segments(&["a", "b"]));
+        assert_eq!(normalize_segments("/a+b"), segments(&["a+b"]));
+        assert_eq!(normalize_segments("/%2e%2e/etc"), None);
+        assert_eq!(normalize_segments("/a/../b"), None);
+        assert_eq!(normalize_segments("/a%5cb"), None);
+        assert_eq!(normalize_segments("/%zz"), None);
+        assert_eq!(normalize_segments("/%ff"), None);
+        assert_eq!(percent_decode("/a+b"), Some("/a+b".to_owned()));
+    }
+
+    #[test]
     fn etag_matches_strong_weak_list_and_star_forms() {
         assert!(etag_matches("\"a\"", "\"a\""));
         assert!(etag_matches("W/\"a\"", "\"a\""));
