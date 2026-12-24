@@ -58,6 +58,14 @@ enum ReloadTrigger {
 struct ReloadFileCache {
     blocklist: Arc<RpzPolicy>,
     fingerprints: HashMap<PathBuf, Option<u64>>,
+    web: Option<WebCacheEntry>,
+}
+
+#[derive(Clone)]
+struct WebCacheEntry {
+    root: PathBuf,
+    fingerprint: crate::web::WebFingerprint,
+    snapshot: Arc<WebSnapshot>,
 }
 
 struct ReloadContext {
@@ -118,12 +126,15 @@ fn blocklist_config_equal(
     left.rpz_paths == right.rpz_paths && left.rpz_origin == right.rpz_origin
 }
 
-fn build_web_snapshot(config: &Config) -> anyhow::Result<Option<Arc<WebSnapshot>>> {
-    let has_doh = config
+fn has_doh_listener(config: &Config) -> bool {
+    config
         .listeners
         .iter()
-        .any(|listener| listener.protocol == Protocol::Doh);
-    if !has_doh {
+        .any(|listener| listener.protocol == Protocol::Doh)
+}
+
+fn build_web_snapshot(config: &Config) -> anyhow::Result<Option<Arc<WebSnapshot>>> {
+    if !has_doh_listener(config) {
         return Ok(None);
     }
     config
@@ -135,6 +146,46 @@ fn build_web_snapshot(config: &Config) -> anyhow::Result<Option<Arc<WebSnapshot>
                 .with_context(|| format!("failed to load web root {}", root.display()))
         })
         .transpose()
+}
+
+fn web_cache_entry(config: &Config, snapshot: &Option<Arc<WebSnapshot>>) -> Option<WebCacheEntry> {
+    let snapshot = snapshot.as_ref()?;
+    let root = config.web.root.as_ref()?;
+    Some(WebCacheEntry {
+        root: root.clone(),
+        fingerprint: snapshot.fingerprint().clone(),
+        snapshot: snapshot.clone(),
+    })
+}
+
+fn build_web_snapshot_cached(
+    config: &Config,
+    cache: &mut Option<WebCacheEntry>,
+) -> anyhow::Result<Option<Arc<WebSnapshot>>> {
+    let Some(root) = config
+        .web
+        .root
+        .as_deref()
+        .filter(|_| has_doh_listener(config))
+    else {
+        *cache = None;
+        return Ok(None);
+    };
+    if let Some(entry) = cache.as_ref().filter(|entry| entry.root == root) {
+        let fingerprint = WebSnapshot::fingerprint_of(root)
+            .with_context(|| format!("failed to load web root {}", root.display()))?;
+        if fingerprint == entry.fingerprint {
+            return Ok(Some(entry.snapshot.clone()));
+        }
+    }
+    let snapshot = WebSnapshot::load(root)
+        .with_context(|| format!("failed to load web root {}", root.display()))?;
+    *cache = Some(WebCacheEntry {
+        root: root.to_path_buf(),
+        fingerprint: snapshot.fingerprint().clone(),
+        snapshot: snapshot.clone(),
+    });
+    Ok(Some(snapshot))
 }
 
 fn tls_configs_equal(
@@ -431,6 +482,7 @@ pub async fn run_with_logging(
         file_cache: Arc::new(Mutex::new(ReloadFileCache {
             blocklist: blocklist.clone(),
             fingerprints: fingerprints_for_config(&config),
+            web: web_cache_entry(&config, &web_snapshot),
         })),
         watched_paths: Arc::new(Mutex::new(watched_paths.clone())),
     });
@@ -665,7 +717,8 @@ async fn reload_once(
         )?
     };
 
-    let web_snapshot = build_web_snapshot(&new_config)?;
+    let mut web_cache = ctx.file_cache.lock().unwrap().web.clone();
+    let web_snapshot = build_web_snapshot_cached(&new_config, &mut web_cache)?;
 
     let new_paths = watched_paths(&new_config, config_path);
     let new_recursive = recursive_roots(&new_config);
@@ -907,6 +960,7 @@ async fn reload_once(
         let mut file_cache = ctx.file_cache.lock().unwrap();
         file_cache.blocklist = new_blocklist.clone();
         file_cache.fingerprints = current_fingerprints.clone();
+        file_cache.web = web_cache;
     }
     *ctx.watched_paths.lock().unwrap() = new_watched.clone();
     tracing::info!("configuration reloaded");
@@ -1149,6 +1203,7 @@ mod tests {
             file_cache: Arc::new(Mutex::new(ReloadFileCache {
                 blocklist: RpzPolicy::empty(),
                 fingerprints: HashMap::new(),
+                web: None,
             })),
             watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -1250,6 +1305,7 @@ mod tests {
             file_cache: Arc::new(Mutex::new(ReloadFileCache {
                 blocklist: RpzPolicy::empty(),
                 fingerprints: HashMap::new(),
+                web: None,
             })),
             watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -1344,6 +1400,7 @@ address = "127.0.0.1:0"
             file_cache: Arc::new(Mutex::new(ReloadFileCache {
                 blocklist: RpzPolicy::empty(),
                 fingerprints: HashMap::new(),
+                web: None,
             })),
             watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -1450,6 +1507,7 @@ address = "127.0.0.1:0"
             file_cache: Arc::new(Mutex::new(ReloadFileCache {
                 blocklist: RpzPolicy::empty(),
                 fingerprints: HashMap::new(),
+                web: None,
             })),
             watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -1558,6 +1616,7 @@ address = "127.0.0.1:0"
             file_cache: Arc::new(Mutex::new(ReloadFileCache {
                 blocklist: RpzPolicy::empty(),
                 fingerprints: HashMap::new(),
+                web: None,
             })),
             watched_paths: Arc::new(Mutex::new(HashSet::new())),
         };

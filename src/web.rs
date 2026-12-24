@@ -13,10 +13,11 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, bail};
 
@@ -37,7 +38,16 @@ pub struct WebFile {
 pub struct WebSnapshot {
     files: HashMap<String, WebFile>,
     index_html: Option<String>,
+    fingerprint: WebFingerprint,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
+pub type WebFingerprint = BTreeMap<String, FileFingerprint>;
 
 #[derive(Clone, Copy)]
 struct WebLimits {
@@ -72,6 +82,7 @@ pub(crate) fn content_etag(bytes: &[u8]) -> String {
 enum LoadMode {
     Full,
     Validate,
+    Fingerprint,
 }
 
 impl WebSnapshot {
@@ -81,6 +92,15 @@ impl WebSnapshot {
 
     pub fn validate(root: &Path) -> anyhow::Result<()> {
         Self::validate_with_limits(root, WebLimits::default())
+    }
+
+    pub fn fingerprint_of(root: &Path) -> anyhow::Result<WebFingerprint> {
+        let snapshot = Self::load_with_limits(root, WebLimits::default(), LoadMode::Fingerprint)?;
+        Ok(snapshot.fingerprint().clone())
+    }
+
+    pub fn fingerprint(&self) -> &WebFingerprint {
+        &self.fingerprint
     }
 
     fn validate_with_limits(root: &Path, limits: WebLimits) -> anyhow::Result<()> {
@@ -104,6 +124,7 @@ impl WebSnapshot {
             canonical_root: canonical_root.clone(),
             files: HashMap::new(),
             index_html: None,
+            fingerprint: BTreeMap::new(),
             total_bytes: 0,
             file_count: 0,
         };
@@ -111,6 +132,7 @@ impl WebSnapshot {
         Ok(Arc::new(Self {
             files: state.files,
             index_html: state.index_html,
+            fingerprint: state.fingerprint,
         }))
     }
 
@@ -129,6 +151,7 @@ struct LoadState {
     canonical_root: PathBuf,
     files: HashMap<String, WebFile>,
     index_html: Option<String>,
+    fingerprint: WebFingerprint,
     total_bytes: usize,
     file_count: usize,
 }
@@ -210,9 +233,20 @@ impl LoadState {
                 self.limits.max_file_bytes
             );
         }
-        if self.mode == LoadMode::Validate {
+        if self.mode != LoadMode::Validate {
+            self.fingerprint.insert(
+                relative.to_owned(),
+                FileFingerprint {
+                    len: metadata.len(),
+                    modified: metadata
+                        .modified()
+                        .with_context(|| format!("failed to inspect {}", path.display()))?,
+                },
+            );
+        }
+        if self.mode != LoadMode::Full {
             self.add_total(metadata.len() as usize)?;
-            if relative == "index.html" {
+            if self.mode == LoadMode::Validate && relative == "index.html" {
                 let bytes = read_bounded(path, self.limits.max_file_bytes)
                     .with_context(|| format!("failed to read {}", path.display()))?;
                 String::from_utf8(bytes)
@@ -371,6 +405,18 @@ mod tests {
         assert!(
             WebSnapshot::load_with_limits(total.path(), test_limits(), LoadMode::Full).is_err()
         );
+    }
+
+    #[test]
+    fn fingerprint_detects_content_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("a.txt"), "one").unwrap();
+        let before = WebSnapshot::fingerprint_of(directory.path()).unwrap();
+        let snapshot = WebSnapshot::load(directory.path()).unwrap();
+        assert_eq!(snapshot.fingerprint(), &before);
+        fs::write(directory.path().join("a.txt"), "one-two").unwrap();
+        let after = WebSnapshot::fingerprint_of(directory.path()).unwrap();
+        assert_ne!(before, after);
     }
 
     #[test]
