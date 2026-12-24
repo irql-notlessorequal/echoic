@@ -573,9 +573,7 @@ async fn reload_loop(
 
         tokio::select! {
             Some(trigger) = rx.recv() => {
-                let watched_now = watched.clone();
-                let recursive_now = recursive.clone();
-                if matches!(trigger, ReloadTrigger::File(ref event) if is_watched_event(event, &watched_now, &recursive_now))
+                if matches!(trigger, ReloadTrigger::File(ref event) if is_watched_event(event, &watched, &recursive))
                     || matches!(trigger, ReloadTrigger::Signal)
                 {
                     dirty = true;
