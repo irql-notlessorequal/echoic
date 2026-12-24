@@ -661,10 +661,24 @@ async fn web_fallback(
         None => {
             if segments.is_empty() {
                 let snapshot = state.service.stats().snapshot();
-                html_response(embedded_landing_page(&runtime.hostname, &snapshot), head)
+                file_response(
+                    &axum::body::Bytes::from(embedded_landing_page(&runtime.hostname, &snapshot)),
+                    "text/html; charset=utf-8",
+                    "no-store",
+                    None,
+                    &headers,
+                    head,
+                )
             } else if segments == ["assets", "landing.css"] {
                 let (bytes, etag) = embedded_css();
-                static_response(bytes, etag, "text/css; charset=utf-8", &headers, head)
+                file_response(
+                    bytes,
+                    "text/css; charset=utf-8",
+                    STATIC_CACHE_CONTROL,
+                    Some(etag),
+                    &headers,
+                    head,
+                )
             } else {
                 StatusCode::NOT_FOUND.into_response()
             }
@@ -675,19 +689,38 @@ async fn web_fallback(
                     Some(template) => {
                         let snapshot = state.service.stats().snapshot();
                         let html = render_index_template(template, &runtime.hostname, &snapshot);
-                        html_response(html, head)
+                        file_response(
+                            &axum::body::Bytes::from(html),
+                            "text/html; charset=utf-8",
+                            "no-store",
+                            None,
+                            &headers,
+                            head,
+                        )
                     }
                     None => StatusCode::NOT_FOUND.into_response(),
                 }
             } else if let Some(file) = web.get(&segments.join("/")) {
-                static_response(&file.bytes, &file.etag, file.content_type, &headers, head)
+                file_response(
+                    &file.bytes,
+                    file.content_type,
+                    STATIC_CACHE_CONTROL,
+                    Some(&file.etag),
+                    &headers,
+                    head,
+                )
             } else {
                 let mut index_path = segments.join("/");
                 index_path.push_str("/index.html");
                 match web.get(&index_path) {
-                    Some(file) => {
-                        static_response(&file.bytes, &file.etag, file.content_type, &headers, head)
-                    }
+                    Some(file) => file_response(
+                        &file.bytes,
+                        file.content_type,
+                        STATIC_CACHE_CONTROL,
+                        Some(&file.etag),
+                        &headers,
+                        head,
+                    ),
                     None => StatusCode::NOT_FOUND.into_response(),
                 }
             }
@@ -695,46 +728,37 @@ async fn web_fallback(
     }
 }
 
-fn html_response(html: String, head: bool) -> Response {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(CACHE_CONTROL, "no-store")
-        .header(axum::http::header::CONTENT_LENGTH, html.len().to_string())
-        .body(axum::body::Body::from(if head {
-            String::new()
-        } else {
-            html
-        }))
-        .unwrap()
-}
-
-fn static_response(
+fn file_response(
     bytes: &axum::body::Bytes,
-    etag: &str,
     content_type: &str,
+    cache_control: &str,
+    etag: Option<&str>,
     headers: &HeaderMap,
     head: bool,
 ) -> Response {
-    let etag_value = HeaderValue::from_str(etag).expect("static etag value");
-    if headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case(etag))
+    let etag_value = etag.map(|etag| HeaderValue::from_str(etag).expect("static etag value"));
+    if let (Some(etag), Some(etag_value)) = (etag, &etag_value)
+        && headers
+            .get(IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case(etag))
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(ETAG, etag_value)
-            .header(CACHE_CONTROL, STATIC_CACHE_CONTROL)
+            .header(CACHE_CONTROL, cache_control)
             .body(axum::body::Body::empty())
             .unwrap();
     }
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, content_type)
-        .header(ETAG, etag_value)
-        .header(CACHE_CONTROL, STATIC_CACHE_CONTROL)
-        .header(axum::http::header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(CACHE_CONTROL, cache_control)
+        .header(axum::http::header::CONTENT_LENGTH, bytes.len().to_string());
+    if let Some(etag_value) = etag_value {
+        builder = builder.header(ETAG, etag_value);
+    }
+    builder
         .body(axum::body::Body::from(if head {
             axum::body::Bytes::new()
         } else {
