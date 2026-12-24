@@ -1,0 +1,340 @@
+// echoic, a recursive DNS resolver.
+// Copyright (C) IRQL_NOT_LESS_OR_EQUAL
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+
+pub const MAX_WEB_FILES: usize = 10_000;
+pub const MAX_WEB_FILE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_WEB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[derive(Clone)]
+pub struct WebFile {
+    pub bytes: axum::body::Bytes,
+    pub content_type: &'static str,
+    pub etag: String,
+}
+
+pub struct WebSnapshot {
+    files: HashMap<String, WebFile>,
+    index_html: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct WebLimits {
+    max_files: usize,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl Default for WebLimits {
+    fn default() -> Self {
+        Self {
+            max_files: MAX_WEB_FILES,
+            max_file_bytes: MAX_WEB_FILE_BYTES,
+            max_total_bytes: MAX_WEB_TOTAL_BYTES,
+        }
+    }
+}
+
+pub(crate) fn content_etag(bytes: &[u8]) -> String {
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("\"{:x}-{:x}\"", bytes.len(), hash)
+}
+
+impl WebSnapshot {
+    pub fn load(root: &Path) -> anyhow::Result<Arc<Self>> {
+        Self::load_with_limits(root, WebLimits::default())
+    }
+
+    fn load_with_limits(root: &Path, limits: WebLimits) -> anyhow::Result<Arc<Self>> {
+        let canonical_root = fs::canonicalize(root)
+            .with_context(|| format!("web root {} is not accessible", root.display()))?;
+        if !canonical_root.is_dir() {
+            bail!("web root {} is not a directory", root.display());
+        }
+        let mut state = LoadState {
+            limits,
+            canonical_root: canonical_root.clone(),
+            files: HashMap::new(),
+            index_html: None,
+            total_bytes: 0,
+            visited_dirs: HashSet::new(),
+        };
+        state.visited_dirs.insert(canonical_root.clone());
+        state.walk(&canonical_root, "")?;
+        Ok(Arc::new(Self {
+            files: state.files,
+            index_html: state.index_html,
+        }))
+    }
+
+    pub fn get(&self, relative: &str) -> Option<&WebFile> {
+        self.files.get(relative)
+    }
+
+    pub fn index_html(&self) -> Option<&str> {
+        self.index_html.as_deref()
+    }
+}
+
+struct LoadState {
+    limits: WebLimits,
+    canonical_root: PathBuf,
+    files: HashMap<String, WebFile>,
+    index_html: Option<String>,
+    total_bytes: usize,
+    visited_dirs: HashSet<PathBuf>,
+}
+
+impl LoadState {
+    fn walk(&mut self, dir: &Path, prefix: &str) -> anyhow::Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .with_context(|| format!("failed to read directory {}", dir.display()))?
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("failed to read directory {}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().into_string().map_err(|name| {
+                anyhow::anyhow!(
+                    "web root contains a file with a non-UTF-8 name: {}",
+                    name.to_string_lossy()
+                )
+            })?;
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .with_context(|| format!("failed to inspect {}", path.display()))?;
+            let resolved = if metadata.file_type().is_symlink() {
+                let target = fs::canonicalize(&path)
+                    .with_context(|| format!("failed to resolve {}", path.display()))?;
+                if !target.starts_with(&self.canonical_root) {
+                    bail!(
+                        "web root entry {} resolves outside the web root",
+                        path.display()
+                    );
+                }
+                target
+            } else {
+                path.clone()
+            };
+            if resolved.is_dir() {
+                if !self.visited_dirs.insert(resolved.clone()) {
+                    bail!("web root contains a directory cycle at {}", relative);
+                }
+                self.walk(&resolved, &relative)?;
+            } else if resolved.is_file() {
+                self.load_file(&resolved, &relative)?;
+            } else {
+                bail!("web root entry {} is not a regular file", relative);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_file(&mut self, path: &Path, relative: &str) -> anyhow::Result<()> {
+        if self.files.len() >= self.limits.max_files {
+            bail!("web root exceeds {} files", self.limits.max_files);
+        }
+        let metadata =
+            fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+        if metadata.len() > self.limits.max_file_bytes as u64 {
+            bail!(
+                "web root file {} exceeds {} bytes",
+                relative,
+                self.limits.max_file_bytes
+            );
+        }
+        let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        if bytes.len() > self.limits.max_file_bytes {
+            bail!(
+                "web root file {} exceeds {} bytes",
+                relative,
+                self.limits.max_file_bytes
+            );
+        }
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| anyhow::anyhow!("web root size overflow"))?;
+        if self.total_bytes > self.limits.max_total_bytes {
+            bail!(
+                "web root exceeds {} total bytes",
+                self.limits.max_total_bytes
+            );
+        }
+        let etag = content_etag(&bytes);
+        if relative == "index.html" {
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| anyhow::anyhow!("web root index.html is not valid UTF-8"))?;
+            self.index_html = Some(text);
+        }
+        self.files.insert(
+            relative.to_owned(),
+            WebFile {
+                bytes: axum::body::Bytes::from(bytes),
+                content_type: content_type(relative),
+                etag,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn content_type(relative: &str) -> &'static str {
+    let extension = relative.rsplit_once('.').map(|(_, ext)| ext);
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("md") => "text/markdown; charset=utf-8",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("pdf") => "application/pdf",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_limits() -> WebLimits {
+        WebLimits {
+            max_files: 4,
+            max_file_bytes: 8,
+            max_total_bytes: 12,
+        }
+    }
+
+    #[test]
+    fn loads_nested_and_well_known_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("index.html"), "<h1>{{hostname}}</h1>").unwrap();
+        fs::create_dir_all(root.join(".well-known")).unwrap();
+        fs::write(root.join(".well-known/security.txt"), "policy").unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/data.bin"), [0_u8, 1, 2, 255]).unwrap();
+
+        let snapshot = WebSnapshot::load(root).unwrap();
+        assert_eq!(snapshot.index_html(), Some("<h1>{{hostname}}</h1>"));
+        let security = snapshot
+            .get(".well-known/security.txt")
+            .expect("security.txt");
+        assert_eq!(security.bytes.as_ref(), b"policy");
+        assert_eq!(security.content_type, "text/plain; charset=utf-8");
+        let binary = snapshot.get("assets/data.bin").expect("data.bin");
+        assert_eq!(binary.bytes.as_ref(), [0_u8, 1, 2, 255]);
+        assert_eq!(binary.content_type, "application/octet-stream");
+        assert!(snapshot.get("missing.txt").is_none());
+    }
+
+    #[test]
+    fn content_types_follow_extensions() {
+        assert_eq!(content_type("a/b.HTML"), "text/html; charset=utf-8");
+        assert_eq!(content_type("app.js"), "text/javascript; charset=utf-8");
+        assert_eq!(content_type("img.PNG"), "image/png");
+        assert_eq!(content_type("no-extension"), "application/octet-stream");
+        assert_eq!(
+            content_type(".well-known/security.txt"),
+            "text/plain; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_root_and_file_root() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(WebSnapshot::load(&directory.path().join("missing")).is_err());
+        let file = directory.path().join("file.txt");
+        fs::write(&file, "x").unwrap();
+        assert!(WebSnapshot::load(&file).is_err());
+    }
+
+    #[test]
+    fn enforces_file_and_total_limits() {
+        let oversized = tempfile::tempdir().unwrap();
+        fs::write(oversized.path().join("big.txt"), "123456789").unwrap();
+        assert!(WebSnapshot::load_with_limits(oversized.path(), test_limits()).is_err());
+
+        let total = tempfile::tempdir().unwrap();
+        fs::write(total.path().join("a.txt"), "123456").unwrap();
+        fs::write(total.path().join("b.txt"), "1234567").unwrap();
+        assert!(WebSnapshot::load_with_limits(total.path(), test_limits()).is_err());
+    }
+
+    #[test]
+    fn root_without_index_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("robots.txt"), "x").unwrap();
+        let snapshot = WebSnapshot::load(directory.path()).unwrap();
+        assert!(snapshot.index_html().is_none());
+    }
+
+    #[test]
+    fn rejects_non_utf8_index() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("index.html"), [0xff_u8]).unwrap();
+        assert!(WebSnapshot::load(directory.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_root_loads_and_escape_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("real.txt"), "real").unwrap();
+        std::os::unix::fs::symlink("real.txt", root.join("link.txt")).unwrap();
+        let snapshot = WebSnapshot::load(&root).unwrap();
+        assert_eq!(
+            snapshot.get("link.txt").expect("link").bytes.as_ref(),
+            b"real"
+        );
+
+        let outside = directory.path().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+        assert!(WebSnapshot::load(&root).is_err());
+    }
+}
