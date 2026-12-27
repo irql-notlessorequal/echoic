@@ -28,7 +28,7 @@ use echoic::stats::Stats;
 use hickory_server::proto::dnssec::Proof;
 use hickory_server::proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_server::proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
-use hickory_server::proto::rr::rdata::{A, SOA};
+use hickory_server::proto::rr::rdata::{A, AAAA, PTR, SOA};
 use hickory_server::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_server::resolver::recursor::{AuthorityData, RecursorError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -521,6 +521,81 @@ async fn rejects_invalid_and_unsupported_queries() {
             .response_code,
         ResponseCode::NotImp
     );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn special_use_names_are_answered_locally() {
+    let server = start(Protocol::Udp, false).await;
+    let address = server.runtime.bound_address;
+    let localhost = Name::from_ascii("localhost.").expect("localhost name");
+    let cases: &[(&str, RecordType, ResponseCode, Option<RData>)] = &[
+        (
+            "foo.localhost.",
+            RecordType::A,
+            ResponseCode::NoError,
+            Some(RData::A(A::new(127, 0, 0, 1))),
+        ),
+        (
+            "foo.localhost.",
+            RecordType::AAAA,
+            ResponseCode::NoError,
+            Some(RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1))),
+        ),
+        (
+            "localhost.",
+            RecordType::PTR,
+            ResponseCode::NoError,
+            Some(RData::PTR(PTR(localhost.clone()))),
+        ),
+        ("localhost.", RecordType::TXT, ResponseCode::NoError, None),
+        (
+            "1.0.0.127.in-addr.arpa.",
+            RecordType::PTR,
+            ResponseCode::NoError,
+            Some(RData::PTR(PTR(localhost.clone()))),
+        ),
+        (
+            "1.0.0.127.in-addr.arpa.",
+            RecordType::TXT,
+            ResponseCode::NoError,
+            None,
+        ),
+        ("www.invalid.", RecordType::A, ResponseCode::NXDomain, None),
+        ("www.test.", RecordType::A, ResponseCode::NXDomain, None),
+        ("abcd.onion.", RecordType::A, ResponseCode::NXDomain, None),
+        ("host.alt.", RecordType::A, ResponseCode::NXDomain, None),
+        ("host.local.", RecordType::A, ResponseCode::NXDomain, None),
+        (
+            "host.home.arpa.",
+            RecordType::A,
+            ResponseCode::NXDomain,
+            None,
+        ),
+        (
+            "1.1.168.192.in-addr.arpa.",
+            RecordType::PTR,
+            ResponseCode::NXDomain,
+            None,
+        ),
+    ];
+    for (name, qtype, rcode, answer) in cases {
+        let response = udp_query(address, query(name, *qtype)).await;
+        assert_eq!(response.metadata.response_code, *rcode, "{name} {qtype}");
+        match answer {
+            Some(expected) => {
+                assert_eq!(response.answers.len(), 1, "{name} {qtype}");
+                assert_eq!(&response.answers[0].data, expected, "{name} {qtype}");
+            }
+            None => assert!(response.answers.is_empty(), "{name} {qtype}"),
+        }
+    }
+
+    let v6_loopback = format!("1{}.ip6.arpa.", ".0".repeat(31));
+    let response = udp_query(address, query(&v6_loopback, RecordType::PTR)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers[0].data, RData::PTR(PTR(localhost)));
 
     server.stop().await;
 }

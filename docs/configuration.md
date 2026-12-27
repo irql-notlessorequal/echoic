@@ -126,6 +126,10 @@ Rules:
 - Multiple LocalData records for one trigger merge into one answer.
 - Supported actions follow RPZ conventions: NXDOMAIN, NODATA, passthru, drop, TCP-only, redirect by CNAME target, and local data records.
 
+## Special-use names
+
+Queries for `localhost` and names under it, loopback reverse names, `invalid`, `test`, `onion`, `alt`, `local`, `home.arpa`, and private-address reverse names are answered locally and are not sent upstream. Address queries under `localhost` return the loopback addresses, PTR queries for loopback reverse names return `localhost`, other `localhost` query types return NODATA, and the remaining listed names return NXDOMAIN. RPZ rules do not apply to these names. Example domains such as `example` and `example.com` resolve normally.
+
 ## Web root
 
 | Key | Default | Meaning |

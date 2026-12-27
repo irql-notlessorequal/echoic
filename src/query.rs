@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 use std::collections::HashMap;
 use std::iter;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -28,9 +28,9 @@ use hickory_server::net::{DnsError, NetError};
 use hickory_server::proto::op::{
     Edns, Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode,
 };
-use hickory_server::proto::rr::rdata::SOA;
 use hickory_server::proto::rr::rdata::opt::{EdnsCode, EdnsOption};
-use hickory_server::proto::rr::{DNSClass, Name, Record, RecordType};
+use hickory_server::proto::rr::rdata::{A, AAAA, PTR, SOA};
+use hickory_server::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_server::resolver::recursor::RecursorError;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::{MessageResponseBuilder, Queries};
@@ -46,6 +46,9 @@ use crate::stats::Stats;
 const KEEPALIVE_TIMEOUT_UNIT_MS: u128 = 100;
 const WARNING_BURST: usize = 3;
 const WARNING_WINDOW: Duration = Duration::from_secs(60);
+const LOCAL_RECORD_TTL: u32 = 3600;
+const LOCALHOST_V4: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const LOCALHOST_V6: Ipv6Addr = Ipv6Addr::LOCALHOST;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WarningKind {
@@ -150,6 +153,72 @@ fn rpz_extended_dns_error(action: &crate::rpz::RpzAction) -> Option<ExtendedDnsE
         crate::rpz::RpzAction::Nxdomain => Some(ExtendedDnsError::Filtered),
         _ => Some(ExtendedDnsError::Blocked),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecialName {
+    Localhost,
+    LoopbackReverse,
+    Negative,
+}
+
+fn name_has_suffix(name: &Name, suffix: &[&str]) -> bool {
+    let labels: Vec<&[u8]> = name.iter().collect();
+    labels.len() >= suffix.len()
+        && labels[labels.len() - suffix.len()..]
+            .iter()
+            .zip(suffix)
+            .all(|(label, expected)| label.eq_ignore_ascii_case(expected.as_bytes()))
+}
+
+fn is_ipv6_loopback_reverse(name: &Name) -> bool {
+    let labels: Vec<&[u8]> = name.iter().collect();
+    labels.len() == 34
+        && labels[0] == b"1"
+        && labels[1..32].iter().all(|label| *label == b"0")
+        && labels[32] == b"ip6"
+        && labels[33] == b"arpa"
+}
+
+fn is_private_reverse(name: &Name) -> bool {
+    if name_has_suffix(name, &["10", "in-addr", "arpa"])
+        || name_has_suffix(name, &["168", "192", "in-addr", "arpa"])
+    {
+        return true;
+    }
+    let labels: Vec<&[u8]> = name.iter().collect();
+    labels.len() >= 4
+        && labels[labels.len() - 3] == b"172"
+        && labels[labels.len() - 2] == b"in-addr"
+        && labels[labels.len() - 1] == b"arpa"
+        && std::str::from_utf8(labels[labels.len() - 4])
+            .ok()
+            .and_then(|label| label.parse::<u8>().ok())
+            .is_some_and(|second| (16..=31).contains(&second))
+}
+
+fn special_name(name: &Name) -> Option<SpecialName> {
+    if is_ipv6_loopback_reverse(name) || name_has_suffix(name, &["127", "in-addr", "arpa"]) {
+        return Some(SpecialName::LoopbackReverse);
+    }
+    if name_has_suffix(name, &["localhost"]) {
+        return Some(SpecialName::Localhost);
+    }
+    if name_has_suffix(name, &["invalid"])
+        || name_has_suffix(name, &["test"])
+        || name_has_suffix(name, &["onion"])
+        || name_has_suffix(name, &["alt"])
+        || name_has_suffix(name, &["local"])
+        || name_has_suffix(name, &["home", "arpa"])
+        || is_private_reverse(name)
+    {
+        return Some(SpecialName::Negative);
+    }
+    None
+}
+
+fn localhost_name() -> Name {
+    Name::from_ascii("localhost.").expect("valid localhost name")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -759,11 +828,11 @@ impl QueryService {
         ));
         answers.extend(target_response.answers.iter().cloned());
 
-        self.send_rpz_message(
+        self.send_local_message(
             response_handle,
-            query,
             answers,
             target_response.metadata.response_code,
+            Some(ExtendedDnsError::Blocked),
             chain,
             ctx,
         )
@@ -798,43 +867,87 @@ impl QueryService {
                 .await;
         }
 
-        self.send_rpz_message(
+        self.send_local_message(
             response_handle,
-            query,
             matching,
             ResponseCode::NoError,
+            Some(ExtendedDnsError::Blocked),
             chain,
             ctx,
         )
         .await
     }
 
-    async fn send_rpz_message<R: ResponseHandler>(
+    async fn send_local_message<R: ResponseHandler>(
         &self,
         response_handle: R,
-        query: &hickory_server::proto::op::Query,
         answers: Vec<Record>,
         response_code: ResponseCode,
+        extended_error: Option<ExtendedDnsError>,
         chain: ChainReply,
         ctx: &ResponseContext<'_>,
     ) -> ResponseInfo {
         let mut message =
             hickory_server::proto::op::Message::response(ctx.request.metadata.id, OpCode::Query);
-        message.add_query(query.clone());
+        message.add_query(ctx.request.queries.queries()[0].original().clone());
         message.metadata.recursion_available = true;
         message.metadata.response_code = response_code;
         for record in answers {
             message.add_answer(record);
         }
 
-        self.send_message(
-            response_handle,
-            message,
-            Some(ExtendedDnsError::Blocked),
-            chain,
-            ctx,
-        )
-        .await
+        self.send_message(response_handle, message, extended_error, chain, ctx)
+            .await
+    }
+
+    async fn respond_special_name<R: ResponseHandler>(
+        &self,
+        response_handle: R,
+        special: SpecialName,
+        query: &hickory_server::proto::op::Query,
+        chain: &ChainReply,
+        ctx: &ResponseContext<'_>,
+    ) -> ResponseInfo {
+        let answer = match special {
+            SpecialName::Negative => {
+                return self
+                    .send_status(response_handle, ResponseCode::NXDomain, None, chain, ctx)
+                    .await;
+            }
+            SpecialName::Localhost => match query.query_type() {
+                RecordType::A => Some(RData::A(A::from(LOCALHOST_V4))),
+                RecordType::AAAA => Some(RData::AAAA(AAAA::from(LOCALHOST_V6))),
+                RecordType::PTR if query.name() == &localhost_name() => {
+                    Some(RData::PTR(PTR(localhost_name())))
+                }
+                _ => None,
+            },
+            SpecialName::LoopbackReverse if query.query_type() == RecordType::PTR => {
+                Some(RData::PTR(PTR(localhost_name())))
+            }
+            SpecialName::LoopbackReverse => None,
+        };
+        match answer {
+            Some(data) => {
+                self.send_local_message(
+                    response_handle,
+                    vec![Record::from_rdata(
+                        query.name().clone(),
+                        LOCAL_RECORD_TTL,
+                        data,
+                    )],
+                    ResponseCode::NoError,
+                    None,
+                    chain.clone(),
+                    ctx,
+                )
+                .await
+            }
+            None => {
+                self.send_status(response_handle, ResponseCode::NoError, None, chain, ctx)
+                    .await
+            }
+        }
     }
 
     fn record_response(
@@ -1087,6 +1200,18 @@ impl QueryService {
         };
         let rate_key = RateKey::from(request.src().ip());
         let query = lower_query.original().clone();
+
+        if let Some(special) = special_name(query.name()) {
+            return self
+                .respond_special_name(
+                    response_handle,
+                    special,
+                    &query,
+                    &chain_request.empty_reply(),
+                    &ctx,
+                )
+                .await;
+        }
 
         if let Some(action) = state.blocklist.evaluate(lower_query.name()) {
             let extended_error = rpz_extended_dns_error(&action);
