@@ -125,6 +125,7 @@ Rules:
 - Conflicting actions for one trigger keep the first definition and log a warning. Duplicate paths are ignored after a warning, and duplicate LocalData records are stored once.
 - Multiple LocalData records for one trigger merge into one answer.
 - Supported actions follow RPZ conventions: NXDOMAIN, NODATA, passthru, drop, TCP-only, redirect by CNAME target, and local data records.
+- CNAME targets in recursive answers are evaluated with the same actions. A matching target replaces the answer.
 
 ## Special-use names
 

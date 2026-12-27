@@ -61,15 +61,37 @@ impl RecursiveResolver for MockResolver {
         match name.as_str() {
             "alias-order.example." => {
                 response.add_answer(a_record("target.example.", [192, 0, 2, 1], Proof::Secure));
-                let mut alias = Record::from_rdata(
-                    query.name().clone(),
-                    60,
-                    RData::CNAME(hickory_server::proto::rr::rdata::CNAME(
-                        Name::from_ascii("target.example.").unwrap(),
-                    )),
-                );
-                alias.proof = Proof::Secure;
-                response.add_answer(alias);
+                response.add_answer(cname_record(
+                    "alias-order.example.",
+                    "target.example.",
+                    Proof::Secure,
+                ));
+                Ok(response)
+            }
+            "via-blocked.example." => {
+                response.add_answer(cname_record(
+                    "via-blocked.example.",
+                    "blocked.example.",
+                    Proof::Indeterminate,
+                ));
+                response.add_answer(a_record(
+                    "blocked.example.",
+                    [192, 0, 2, 99],
+                    Proof::Indeterminate,
+                ));
+                Ok(response)
+            }
+            "via-allowed.example." => {
+                response.add_answer(cname_record(
+                    "via-allowed.example.",
+                    "target.example.",
+                    Proof::Indeterminate,
+                ));
+                response.add_answer(a_record(
+                    "target.example.",
+                    [192, 0, 2, 1],
+                    Proof::Indeterminate,
+                ));
                 Ok(response)
             }
             "secure.example." => {
@@ -217,6 +239,18 @@ fn query(name: &str, query_type: RecordType) -> Message {
         query_type,
     ));
     message
+}
+
+fn cname_record(name: &str, target: &str, proof: Proof) -> Record {
+    let mut record = Record::from_rdata(
+        Name::from_ascii(name).expect("record name"),
+        60,
+        RData::CNAME(hickory_server::proto::rr::rdata::CNAME(
+            Name::from_ascii(target).expect("target name"),
+        )),
+    );
+    record.proof = proof;
+    record
 }
 
 fn a_record(name: &str, address: [u8; 4], proof: Proof) -> Record {
@@ -934,6 +968,65 @@ address = "127.0.0.1:0"
     assert!(response.answers.iter().any(|record| {
         record.record_type() == RecordType::A && record.name.to_string() == "local.example.com."
     }));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rpz_blocks_cname_targets_in_recursive_answers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rpz_path = dir.path().join("block.rpz");
+    std::fs::write(
+        &rpz_path,
+        r#"
+$ORIGIN rpz.local.
+ 300
+@ SOA localhost. root.localhost. 1 1h 15m 30d 2h
+  NS localhost.
+blocked.example CNAME .
+"#,
+    )
+    .expect("write rpz");
+
+    let source = format!(
+        r#"
+[logging]
+level = "off"
+
+[blocklist]
+rpz_paths = ["{}"]
+
+[server_limits]
+max_udp_payload = 512
+query_timeout = "2s"
+
+[dnssec]
+enabled = false
+
+[[listeners]]
+name = "test"
+protocol = "udp"
+address = "127.0.0.1:0"
+"#,
+        rpz_path.display()
+    );
+    let config = Config::from_toml_str(&source).expect("config");
+    let server = start_config(&config, false, 16).await;
+    let address = server.runtime.bound_address;
+
+    let mut blocked = query("via-blocked.example.", RecordType::A);
+    blocked.set_edns(Edns::new());
+    let response = udp_query(address, blocked).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+    assert!(response.answers.is_empty());
+    assert_eq!(server.stats.snapshot().blocked, 1);
+
+    let allowed = udp_query(address, query("via-allowed.example.", RecordType::A)).await;
+    assert_eq!(allowed.metadata.response_code, ResponseCode::NoError);
+    assert!(allowed.answers.iter().any(|record| {
+        record.record_type() == RecordType::A && record.name.to_string() == "target.example."
+    }));
+    assert_eq!(server.stats.snapshot().blocked, 1);
 
     server.stop().await;
 }

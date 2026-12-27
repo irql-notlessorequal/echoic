@@ -155,6 +155,29 @@ fn rpz_extended_dns_error(action: &crate::rpz::RpzAction) -> Option<ExtendedDnsE
     }
 }
 
+fn rpz_action_applies(action: &crate::rpz::RpzAction, protocol: Protocol) -> bool {
+    match action {
+        crate::rpz::RpzAction::Passthru => false,
+        crate::rpz::RpzAction::TcpOnly => protocol == Protocol::Udp,
+        _ => true,
+    }
+}
+
+fn rpz_action_for_cname_targets(
+    policy: &crate::rpz::RpzPolicy,
+    message: &hickory_server::proto::op::Message,
+    protocol: Protocol,
+) -> Option<crate::rpz::RpzAction> {
+    message.answers.iter().find_map(|record| {
+        let RData::CNAME(target) = &record.data else {
+            return None;
+        };
+        policy
+            .evaluate(&target.0)
+            .filter(|action| rpz_action_applies(action, protocol))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpecialName {
     Localhost,
@@ -790,6 +813,75 @@ impl QueryService {
             .await
     }
 
+    async fn respond_to_rpz_action<R: ResponseHandler>(
+        &self,
+        response_handle: R,
+        action: crate::rpz::RpzAction,
+        query: &hickory_server::proto::op::Query,
+        chain: ChainReply,
+        ctx: &ResponseContext<'_>,
+    ) -> ResponseInfo {
+        let extended_error = rpz_extended_dns_error(&action);
+        if extended_error.is_some() {
+            self.stats.record_blocked();
+        }
+        match action {
+            crate::rpz::RpzAction::Passthru => unreachable!("caller filters passthru actions"),
+            crate::rpz::RpzAction::Nxdomain => {
+                self.send_status(
+                    response_handle,
+                    ResponseCode::NXDomain,
+                    extended_error,
+                    &chain,
+                    ctx,
+                )
+                .await
+            }
+            crate::rpz::RpzAction::Nodata => {
+                self.send_status(
+                    response_handle,
+                    ResponseCode::NoError,
+                    extended_error,
+                    &chain,
+                    ctx,
+                )
+                .await
+            }
+            crate::rpz::RpzAction::Drop => {
+                if self.protocol == Protocol::Doh {
+                    self.send_status(
+                        response_handle,
+                        ResponseCode::NoError,
+                        extended_error,
+                        &chain,
+                        ctx,
+                    )
+                    .await
+                } else {
+                    drop_response(ctx.request)
+                }
+            }
+            crate::rpz::RpzAction::TcpOnly => {
+                self.send_status_truncated(
+                    response_handle,
+                    ResponseCode::NoError,
+                    extended_error,
+                    &chain,
+                    ctx,
+                )
+                .await
+            }
+            crate::rpz::RpzAction::Redirect(target, ttl) => {
+                self.send_rpz_redirect(response_handle, query, target, ttl, chain, ctx)
+                    .await
+            }
+            crate::rpz::RpzAction::LocalData(records) => {
+                self.send_rpz_local_data(response_handle, query, records, chain, ctx)
+                    .await
+            }
+        }
+    }
+
     async fn send_rpz_redirect<R: ResponseHandler>(
         &self,
         response_handle: R,
@@ -1213,87 +1305,18 @@ impl QueryService {
                 .await;
         }
 
-        if let Some(action) = state.blocklist.evaluate(lower_query.name()) {
-            let extended_error = rpz_extended_dns_error(&action);
-            if extended_error.is_some() {
-                self.stats.record_blocked();
-            }
-
-            match action {
-                crate::rpz::RpzAction::Passthru => {}
-                crate::rpz::RpzAction::Nxdomain => {
-                    return self
-                        .send_status(
-                            response_handle,
-                            ResponseCode::NXDomain,
-                            extended_error,
-                            &chain_request.empty_reply(),
-                            &ctx,
-                        )
-                        .await;
-                }
-                crate::rpz::RpzAction::Nodata => {
-                    return self
-                        .send_status(
-                            response_handle,
-                            ResponseCode::NoError,
-                            extended_error,
-                            &chain_request.empty_reply(),
-                            &ctx,
-                        )
-                        .await;
-                }
-                crate::rpz::RpzAction::Drop => {
-                    if self.protocol == Protocol::Doh {
-                        return self
-                            .send_status(
-                                response_handle,
-                                ResponseCode::NoError,
-                                extended_error,
-                                &chain_request.empty_reply(),
-                                &ctx,
-                            )
-                            .await;
-                    }
-                    return drop_response(request);
-                }
-                crate::rpz::RpzAction::TcpOnly => {
-                    if self.protocol == Protocol::Udp {
-                        return self
-                            .send_status_truncated(
-                                response_handle,
-                                ResponseCode::NoError,
-                                extended_error,
-                                &chain_request.empty_reply(),
-                                &ctx,
-                            )
-                            .await;
-                    }
-                }
-                crate::rpz::RpzAction::Redirect(target, ttl) => {
-                    return self
-                        .send_rpz_redirect(
-                            response_handle,
-                            &query,
-                            target.clone(),
-                            ttl,
-                            chain_request.empty_reply(),
-                            &ctx,
-                        )
-                        .await;
-                }
-                crate::rpz::RpzAction::LocalData(records) => {
-                    return self
-                        .send_rpz_local_data(
-                            response_handle,
-                            &query,
-                            records,
-                            chain_request.empty_reply(),
-                            &ctx,
-                        )
-                        .await;
-                }
-            }
+        if let Some(action) = state.blocklist.evaluate(lower_query.name())
+            && rpz_action_applies(&action, self.protocol)
+        {
+            return self
+                .respond_to_rpz_action(
+                    response_handle,
+                    action,
+                    &query,
+                    chain_request.empty_reply(),
+                    &ctx,
+                )
+                .await;
         }
 
         match tokio::time::timeout(
@@ -1303,6 +1326,19 @@ impl QueryService {
         .await
         {
             Ok(Ok(resolved)) => {
+                if let Some(action) =
+                    rpz_action_for_cname_targets(&state.blocklist, &resolved.message, self.protocol)
+                {
+                    return self
+                        .respond_to_rpz_action(
+                            response_handle,
+                            action,
+                            &query,
+                            chain_request.empty_reply(),
+                            &ctx,
+                        )
+                        .await;
+                }
                 if resolved.cache_hit {
                     self.stats.record_cache_hit(1);
                 }
@@ -1358,6 +1394,19 @@ impl QueryService {
                     .stale_cached_response(query.clone(), dnssec_ok)
                     .await
                 {
+                    if let Some(action) =
+                        rpz_action_for_cname_targets(&state.blocklist, &message, self.protocol)
+                    {
+                        return self
+                            .respond_to_rpz_action(
+                                response_handle,
+                                action,
+                                &query,
+                                chain_request.empty_reply(),
+                                &ctx,
+                            )
+                            .await;
+                    }
                     self.stats.record_cache_hit(1);
                     return self
                         .send_message(
