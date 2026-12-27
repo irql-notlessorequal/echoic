@@ -447,13 +447,24 @@ async fn preserves_negative_soa_and_nxdomain() {
 #[tokio::test]
 async fn maps_recursor_failures_to_servfail_and_counts_them() {
     let server = start(Protocol::Udp, false).await;
-    let response = udp_query(
-        server.runtime.bound_address,
-        query("fail.example.", RecordType::A),
-    )
-    .await;
+    let mut request = query("fail.example.", RecordType::A);
+    request.set_edns(Edns::new());
+    let response = udp_query(server.runtime.bound_address, request).await;
 
     assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    let error = response
+        .edns
+        .as_ref()
+        .expect("response edns")
+        .option(EdnsCode::Unknown(15))
+        .expect("extended DNS error option");
+    match error {
+        EdnsOption::Unknown(code, value) => {
+            assert_eq!(*code, 15);
+            assert_eq!(u16::from_be_bytes([value[0], value[1]]), 22);
+        }
+        other => panic!("unexpected extended DNS error option: {other:?}"),
+    }
     assert_eq!(server.stats.snapshot().servfail, 1);
 
     server.stop().await;
@@ -822,7 +833,7 @@ async fn tcp_keepalive_is_included_in_tcp_responses() {
     ));
     let mut edns = Edns::new();
     edns.options_mut()
-        .insert(EdnsOption::Unknown(EdnsCode::Padding.into(), vec![0; 4]));
+        .insert(EdnsOption::Unknown(EdnsCode::Keepalive.into(), vec![0, 10]));
     request.set_edns(edns);
 
     let response = tcp_query(address, request).await;
@@ -840,6 +851,22 @@ async fn tcp_keepalive_is_included_in_tcp_responses() {
         other => panic!("unexpected keepalive option: {other:?}"),
     }
 
+    let mut request = Message::query();
+    request.add_query(Query::query(
+        Name::from_ascii("example.com.").expect("name"),
+        RecordType::A,
+    ));
+    request.set_edns(Edns::new());
+    let response = tcp_query(address, request).await;
+    assert!(
+        response
+            .edns
+            .as_ref()
+            .expect("response edns")
+            .option(EdnsCode::Keepalive)
+            .is_none()
+    );
+
     server.stop().await;
 }
 
@@ -854,23 +881,22 @@ async fn ecs_option_is_not_echoed() {
         RecordType::A,
     ));
     let mut edns = Edns::new();
+    edns.set_dnssec_ok(true);
     edns.options_mut()
         .insert(EdnsOption::Subnet(ClientSubnet::new(
             IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
             24,
             0,
         )));
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(10, vec![1, 2, 3, 4]));
     request.set_edns(edns);
 
     let response = udp_query(address, request).await;
-    assert!(
-        response
-            .edns
-            .as_ref()
-            .expect("response edns")
-            .option(EdnsCode::Subnet)
-            .is_none()
-    );
+    let edns = response.edns.as_ref().expect("response edns");
+    assert!(edns.option(EdnsCode::Subnet).is_none());
+    assert!(edns.option(EdnsCode::Unknown(10)).is_none());
+    assert!(edns.flags().dnssec_ok);
 
     server.stop().await;
 }
@@ -2313,7 +2339,7 @@ address = "127.0.0.1:0"
 }
 
 #[tokio::test]
-async fn rpz_redirect_failure_has_no_extended_dns_error() {
+async fn rpz_redirect_failure_includes_extended_dns_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let rpz_path = dir.path().join("block.rpz");
     std::fs::write(
@@ -2363,7 +2389,7 @@ address = "127.0.0.1:0"
     message.set_edns(Edns::new());
     let response = udp_query(address, message).await;
     assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
-    assert_eq!(ede_info_code(&response), None);
+    assert_eq!(ede_info_code(&response), Some(22));
 
     server.stop().await;
 }

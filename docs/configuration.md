@@ -20,6 +20,8 @@ Durations use humantime syntax such as `"10s"`, `"200ms"`, or `"3600s"`.
 | `edns.padding_random` | `false` | Fill padding with random bytes instead of zeroes. |
 | `chain.enabled` | `false` | Answer RFC 7901 CHAIN requests. Requires DNSSEC validation to be enabled. |
 
+Response EDNS records are built from supported options only. Client subnet, cookie, and other unrecognised options are not echoed. TCP keepalive is returned on TCP and DoT only when the client sent the option. Unreachable-authority failures return Extended DNS Error 22.
+
 ## Security
 
 | Key | Default | Meaning |

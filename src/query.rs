@@ -113,12 +113,15 @@ impl WarningThrottle {
     }
 }
 
+const EDE_OPTION_CODE: u16 = 15;
+
 #[derive(Clone, Copy, Debug)]
 enum ExtendedDnsError {
     DnssecBogus,
     Blocked,
     Filtered,
     StaleAnswer,
+    NoReachableAuthority,
 }
 
 impl ExtendedDnsError {
@@ -128,6 +131,7 @@ impl ExtendedDnsError {
             Self::Blocked => 15,
             Self::Filtered => 17,
             Self::StaleAnswer => 3,
+            Self::NoReachableAuthority => 22,
         }
     }
 
@@ -137,6 +141,7 @@ impl ExtendedDnsError {
             Self::Blocked => "Blocked",
             Self::Filtered => "Filtered",
             Self::StaleAnswer => "Stale Answer",
+            Self::NoReachableAuthority => "No Reachable Authority",
         }
     }
 
@@ -626,37 +631,35 @@ impl QueryService {
         let state = ctx.completion.state;
         let metadata = message.metadata;
         let mut edns = response_edns(request, state, self.protocol, extended_error, chain);
-        if let Some(edns) = &mut edns {
-            edns.options_mut().remove(EdnsCode::Padding);
-            if padding_requested(request, state) {
-                let measurement = MessageResponseBuilder::new(&request.queries, Some(edns)).build(
-                    metadata,
-                    &message.answers,
-                    &message.authorities,
-                    iter::empty::<&Record>(),
-                    &message.additionals,
-                );
-                let mut bytes = Vec::new();
-                let mut encoder =
-                    hickory_server::proto::serialize::binary::BinEncoder::new(&mut bytes);
-                match measurement.destructive_emit(&mut encoder) {
-                    Ok(_) => {
-                        let pad_len = padding_len(state, bytes.len());
-                        let fits_udp_cap = padding_fits_transport(
-                            self.protocol,
-                            bytes.len(),
-                            pad_len,
-                            udp_payload_cap(request, state),
-                        );
-                        if fits_udp_cap {
-                            edns.options_mut().insert(EdnsOption::Unknown(
-                                EdnsCode::Padding.into(),
-                                padding_bytes(state, pad_len),
-                            ));
-                        }
+        if let Some(edns) = &mut edns
+            && padding_requested(request, state)
+        {
+            let measurement = MessageResponseBuilder::new(&request.queries, Some(edns)).build(
+                metadata,
+                &message.answers,
+                &message.authorities,
+                iter::empty::<&Record>(),
+                &message.additionals,
+            );
+            let mut bytes = Vec::new();
+            let mut encoder = hickory_server::proto::serialize::binary::BinEncoder::new(&mut bytes);
+            match measurement.destructive_emit(&mut encoder) {
+                Ok(_) => {
+                    let pad_len = padding_len(state, bytes.len());
+                    let fits_udp_cap = padding_fits_transport(
+                        self.protocol,
+                        bytes.len(),
+                        pad_len,
+                        udp_payload_cap(request, state),
+                    );
+                    if fits_udp_cap {
+                        edns.options_mut().insert(EdnsOption::Unknown(
+                            EdnsCode::Padding.into(),
+                            padding_bytes(state, pad_len),
+                        ));
                     }
-                    Err(error) => tracing::debug!(%error, "failed to measure DNS response padding"),
                 }
+                Err(error) => tracing::debug!(%error, "failed to measure DNS response padding"),
             }
         }
         let response = MessageResponseBuilder::new(&request.queries, edns.as_ref()).build(
@@ -905,7 +908,13 @@ impl QueryService {
             Ok(Ok(response)) => response,
             _ => {
                 return self
-                    .send_status(response_handle, ResponseCode::ServFail, None, &chain, ctx)
+                    .send_status(
+                        response_handle,
+                        ResponseCode::ServFail,
+                        Some(ExtendedDnsError::NoReachableAuthority),
+                        &chain,
+                        ctx,
+                    )
                     .await;
             }
         };
@@ -1421,7 +1430,7 @@ impl QueryService {
                 self.send_status(
                     response_handle,
                     ResponseCode::ServFail,
-                    None,
+                    Some(ExtendedDnsError::NoReachableAuthority),
                     &chain_request.empty_reply(),
                     &ctx,
                 )
@@ -1502,7 +1511,7 @@ impl QueryService {
         self.send_status(
             response_handle,
             ResponseCode::ServFail,
-            None,
+            Some(ExtendedDnsError::NoReachableAuthority),
             &chain_request.empty_reply(),
             ctx,
         )
@@ -1678,24 +1687,26 @@ fn response_edns(
     chain: &ChainReply,
 ) -> Option<Edns> {
     request.edns.as_ref().map(|request_edns| {
-        let mut edns = request_edns.clone();
-        let max_payload = edns.max_payload().max(512).min(state.max_udp_payload);
+        let mut edns = Edns::new();
+        let max_payload = request_edns
+            .max_payload()
+            .max(512)
+            .min(state.max_udp_payload);
         edns.set_max_payload(max_payload);
-        edns.set_version(0);
-        edns.options_mut().remove(EdnsCode::Subnet);
-        edns.options_mut().remove(EdnsCode::Chain);
+        edns.set_dnssec_ok(request_edns.flags().dnssec_ok);
         if let Some(payload) = chain.option_payload() {
             edns.options_mut()
                 .insert(EdnsOption::Unknown(EdnsCode::Chain.into(), payload));
         }
 
-        if matches!(protocol, Protocol::Tcp | Protocol::Dot) {
+        if matches!(protocol, Protocol::Tcp | Protocol::Dot)
+            && request_edns.option(EdnsCode::Keepalive).is_some()
+        {
             let timeout = state
                 .idle_timeout
                 .as_millis()
                 .div_ceil(KEEPALIVE_TIMEOUT_UNIT_MS)
                 .clamp(1, u16::MAX as u128) as u16;
-            edns.options_mut().remove(EdnsCode::Keepalive);
             edns.options_mut().insert(EdnsOption::Unknown(
                 EdnsCode::Keepalive.into(),
                 timeout.to_be_bytes().to_vec(),
@@ -1703,9 +1714,8 @@ fn response_edns(
         }
 
         if let Some(error) = extended_error {
-            edns.options_mut().remove(EdnsCode::Unknown(15));
             edns.options_mut()
-                .insert(EdnsOption::Unknown(15, error.encode()));
+                .insert(EdnsOption::Unknown(EDE_OPTION_CODE, error.encode()));
         }
 
         edns
