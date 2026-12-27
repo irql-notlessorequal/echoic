@@ -28,7 +28,7 @@ use echoic::stats::Stats;
 use hickory_server::proto::dnssec::Proof;
 use hickory_server::proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_server::proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
-use hickory_server::proto::rr::rdata::{A, AAAA, PTR, SOA};
+use hickory_server::proto::rr::rdata::{A, AAAA, HTTPS, PTR, SOA, SVCB};
 use hickory_server::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_server::resolver::recursor::{AuthorityData, RecursorError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,6 +78,18 @@ impl RecursiveResolver for MockResolver {
                     "blocked.example.",
                     [192, 0, 2, 99],
                     Proof::Indeterminate,
+                ));
+                Ok(response)
+            }
+            "svc.example." => {
+                let record = SVCB::new(1, Name::root(), Vec::new());
+                response.add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    match query.query_type() {
+                        RecordType::HTTPS => RData::HTTPS(HTTPS(record)),
+                        _ => RData::SVCB(record),
+                    },
                 ));
                 Ok(response)
             }
@@ -566,6 +578,26 @@ async fn rejects_invalid_and_unsupported_queries() {
             .response_code,
         ResponseCode::NotImp
     );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn svcb_and_https_queries_pass_through() {
+    let server = start(Protocol::Udp, false).await;
+    for qtype in [RecordType::SVCB, RecordType::HTTPS] {
+        let response = udp_query(server.runtime.bound_address, query("svc.example.", qtype)).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
+        let record = &response.answers[0];
+        assert_eq!(record.record_type(), qtype);
+        let priority = match &record.data {
+            RData::SVCB(svcb) => svcb.svc_priority,
+            RData::HTTPS(https) => https.svc_priority,
+            other => panic!("unexpected record data: {other:?}"),
+        };
+        assert_eq!(priority, 1);
+    }
 
     server.stop().await;
 }

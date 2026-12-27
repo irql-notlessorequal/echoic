@@ -58,6 +58,15 @@ Webroot files reload automatically when changed anywhere under `web.root`; an in
 
 `[security]` applies to DoT and DoH listeners. `min_tls_version` defaults to `"1.2"`; setting it to `"1.3"` rejects TLS 1.2 handshakes. `block_small_curves = true` allows only P-384 key exchange and excludes X25519 and P-256, which breaks clients that do not offer P-384. `post_quantum = true` offers X25519MLKEM768 first, even with the curve floor. DNSSEC validation and upstream DoT are unchanged. TLS state is rebuilt on reload, so these settings take effect on SIGHUP or file change.
 
+## SVCB publication
+
+Echoic resolves SVCB and HTTPS queries like other types. It does not serve Service Binding records for its own listeners; publish those records in the operator zone for the resolver hostname. For a DoH hostname of `dns.example.com`, the zone can contain records such as:
+
+```text
+_dns.dns.example.com. 3600 IN SVCB 1 dns.example.com. alpn=h2,http/1.1 port=443 dohpath=/dns-query
+_dns.dns.example.com. 3600 IN SVCB 1 dns.example.com. alpn=dot port=853
+```
+
 ## Metrics and readiness
 
 DoH listeners expose Prometheus text metrics at `/metrics`, using the listener's hostname and ACL rules. Metrics include served requests by protocol, admission rejections, SERVFAILs, blocked requests, cache operations, upstream failures, query duration sum and count, and available global query permits. Cache counters include internal resolver operations and complete-response cache hits.
