@@ -2,7 +2,7 @@
 
 Echoic reads one TOML file. The default path is `/etc/echoic/echoic.toml`; `--config` overrides it. Relative `cert`, `key`, `root_hints`, `trust_anchor`, `web.root`, and `rpz_paths` entries resolve against the directory containing the config file. Every table rejects unknown fields. `echoic --check-config` validates structure and semantics without binding sockets and prints `configuration OK` on success.
 
-Durations use humantime syntax such as `"10s"`, `"200ms"`, or `"3600s"`.
+Durations use a number and unit such as `"10s"`, `"200ms"`, or `"1h 15m"`. Supported units are `ns`, `us`, `ms`, `s`, `m`, `h`, `d`, and `w`, with optional long names.
 
 ## Logging
 

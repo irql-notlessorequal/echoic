@@ -919,7 +919,10 @@ pub struct UpstreamLimits {
     #[serde(default)]
     pub per_server: Option<UpstreamQuota>,
     pub max_pending: usize,
-    #[serde(default = "default_upstream_max_wait", with = "humantime_serde")]
+    #[serde(
+        default = "default_upstream_max_wait",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub max_wait: Duration,
 }
 
@@ -977,13 +980,22 @@ pub struct CacheConfig {
     pub path: Option<PathBuf>,
     #[serde(default = "default_cache_max_entries")]
     pub max_entries: u64,
-    #[serde(default = "default_cache_flush_interval", with = "humantime_serde")]
+    #[serde(
+        default = "default_cache_flush_interval",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub flush_interval: Duration,
-    #[serde(default = "default_cache_max_ttl", with = "humantime_serde")]
+    #[serde(
+        default = "default_cache_max_ttl",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub max_ttl: Duration,
     #[serde(default)]
     pub serve_stale: bool,
-    #[serde(default = "default_cache_stale_ttl", with = "humantime_serde")]
+    #[serde(
+        default = "default_cache_stale_ttl",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub stale_ttl: Duration,
 }
 
@@ -1021,11 +1033,20 @@ pub struct ServerLimits {
     pub max_doh_uri: usize,
     #[serde(default = "default_max_inflight_queries")]
     pub max_inflight_queries: usize,
-    #[serde(default = "default_query_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_query_timeout",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub query_timeout: Duration,
-    #[serde(default = "default_idle_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_idle_timeout",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub idle_timeout: Duration,
-    #[serde(default = "default_shutdown_grace", with = "humantime_serde")]
+    #[serde(
+        default = "default_shutdown_grace",
+        deserialize_with = "duration_serde::deserialize"
+    )]
     pub shutdown_grace: Duration,
 }
 
@@ -1128,6 +1149,100 @@ fn default_shutdown_grace() -> Duration {
 
 fn default_upstream_max_wait() -> Duration {
     DEFAULT_UPSTREAM_MAX_WAIT
+}
+
+mod duration_serde {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+    use serde::de::{self, Deserializer};
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        parse_duration(&value).map_err(de::Error::custom)
+    }
+
+    fn parse_duration(input: &str) -> Result<Duration, String> {
+        let mut rest = input.trim();
+        if rest.is_empty() {
+            return Err("duration must not be empty".to_owned());
+        }
+        let mut total = Duration::ZERO;
+        while !rest.is_empty() {
+            let number_end = rest
+                .find(|character: char| !character.is_ascii_digit() && character != '.')
+                .unwrap_or(rest.len());
+            if number_end == 0 {
+                return Err(format!("invalid duration {input:?}"));
+            }
+            let number: f64 = rest[..number_end]
+                .parse()
+                .map_err(|_| format!("invalid duration {input:?}"))?;
+            if !number.is_finite() || number < 0.0 {
+                return Err(format!("invalid duration {input:?}"));
+            }
+            rest = &rest[number_end..];
+            let unit_end = rest
+                .find(|character: char| {
+                    character.is_ascii_digit() || character == '.' || character.is_whitespace()
+                })
+                .unwrap_or(rest.len());
+            if unit_end == 0 {
+                return Err(format!("duration {input:?} is missing a unit"));
+            }
+            let unit = &rest[..unit_end];
+            let seconds = number
+                * seconds_per_unit(unit)
+                    .ok_or_else(|| format!("unknown duration unit {unit:?}"))?;
+            let part = Duration::try_from_secs_f64(seconds)
+                .map_err(|_| format!("duration {input:?} is out of range"))?;
+            total = total
+                .checked_add(part)
+                .ok_or_else(|| format!("duration {input:?} is out of range"))?;
+            rest = rest[unit_end..].trim_start();
+        }
+        Ok(total)
+    }
+
+    fn seconds_per_unit(unit: &str) -> Option<f64> {
+        match unit {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => Some(1e-9),
+            "us" | "usec" | "usecs" | "microsecond" | "microseconds" => Some(1e-6),
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Some(1e-3),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(1.0),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+            "d" | "day" | "days" => Some(86_400.0),
+            "w" | "week" | "weeks" => Some(604_800.0),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_duration_strings() {
+            assert_eq!(parse_duration("0s").unwrap(), Duration::ZERO);
+            assert_eq!(parse_duration("200ms").unwrap(), Duration::from_millis(200));
+            assert_eq!(parse_duration("1h 15m").unwrap(), Duration::from_secs(4500));
+            assert_eq!(
+                parse_duration("2w").unwrap(),
+                Duration::from_secs(1_209_600)
+            );
+        }
+
+        #[test]
+        fn rejects_invalid_durations() {
+            for input in ["", "10", "10fortnights", "1..2s", "ten seconds"] {
+                assert!(parse_duration(input).is_err(), "{input:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
